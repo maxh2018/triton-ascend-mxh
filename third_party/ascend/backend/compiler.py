@@ -23,19 +23,21 @@ import functools
 import hashlib
 import glob
 import json
+import math
 import os
 import re
 import shlex
 import subprocess
 import tempfile
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple
 
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
 from triton._C.libtriton.ascend import ir as ascend_ir
+from triton.backends.ascend.simt_short_copy import short_copy_rejection
 try:
     from triton._C.libtriton import distributed
 except ImportError:
@@ -540,6 +542,17 @@ def _refine_ta_simt_auto_blockify_v1_superblock(mod, metadata, super_block_facto
 
 def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
     # use triton_adapter to lower Triton-MLIR to linalg
+    short_copy_config = getattr(opt, "short_copy_simt_config", None)
+    if (short_copy_config and metadata.get("compile_mode") == "simd_simt_template"
+            and short_copy_rejection(mod, (opt.logical_program_count_hint,),
+                                     independent_programs=opt.assume_short_copy_independent) is None):
+        warps, factor, shared_mem = short_copy_config
+        ttir = str(mod)
+        if factor == 1 or (not opt.has_auto_blockify_blacklist_op and not _get_auto_blockify_blacklist_reasons(ttir)):
+            metadata.update(short_copy_simt_selected=True, compile_mode="simt_only",
+                            force_simt_only=True, parallel_mode="simt", num_warps=warps,
+                            superblock_factor=factor, shared_mem_dynamic_size=shared_mem)
+            return ttir
     analysis_ttir_code = ""
     if metadata.get("compile_mode") == "simd_simt" and opt.auto_simt_scope_mode != "off":
         if opt.enable_ttir_layout_merge:
@@ -1764,6 +1777,10 @@ class NPUOptions:
     # Optional runtime launch fact used by SuperBlock costing. Zero means the
     # frontend cannot provide a stable logical-program count for this compile.
     logical_program_count_hint: int = 0
+    # Host contract: in-bounds, non-wrapping accesses with disjoint writes
+    # and no inter-program read/write dependencies.
+    assume_short_copy_independent: bool = False
+    short_copy_simt_config: Optional[Tuple[int, int, int]] = None
     physical_vector_core_count_hint: int = 0
     # Native AscendModel selection: Python only schedules the C++ passes.
     auto_simt_scope_mode: str = ""
@@ -1967,6 +1984,17 @@ class AscendBackend(BaseBackend):
             if options.shared_mem_dynamic_size is None:
                 object.__setattr__(options, "shared_mem_dynamic_size", 122880)
 
+    def get_launch_compile_options(self, grid, bound_args, options):
+        if (options.get("assume_short_copy_independent") is not True
+                or options.get("compile_mode") is not None
+                or os.environ.get("TRITON_ASCEND_COMPILE_MODE")):
+            return grid, {}
+        if callable(grid):
+            grid = grid(bound_args)
+        valid_grid = (isinstance(grid, (tuple, list)) and 1 <= len(grid) <= 3
+                      and all(type(n) is int and n > 0 for n in grid))
+        return grid, {"logical_program_count_hint": math.prod(grid) if valid_grid else 0}
+
     def parse_options(self, opts) -> Any:
         # TODO: get available targets when building options?
         if self.target.backend == "npu":
@@ -1980,6 +2008,21 @@ class AscendBackend(BaseBackend):
             if options.enable_dynamic_cv_pipeline is None:
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", is_compile_on_910_95())
             self.compile_mode_setup(options)
+            # The second JIT parse receives the serialized dataclass, including
+            # the first parse's decision about default and explicit options.
+            if ("short_copy_simt_config" not in opts and options.compile_on_910_95
+                    and options.arch.startswith("Ascend950PR")
+                    and options.assume_short_copy_independent is True
+                    and opts.get("compile_mode") is None and not os.environ.get("TRITON_ASCEND_COMPILE_MODE")
+                    and not (options.force_simt_only or options.force_simt_template)):
+                warps = opts.get("num_warps", 4)
+                factor = opts.get("superblock_factor") or 8
+                shared_mem = opts.get("shared_mem_dynamic_size")
+                if (type(warps) is int and type(factor) is int
+                        and warps in (1, 2, 4, 8, 16, 32, 64) and factor in (1, 2, 4, 8, 16, 32, 64)
+                        and warps * factor <= 64 and (factor == 1 or options.enable_auto_blockify is not False)):
+                    object.__setattr__(options, "short_copy_simt_config",
+                                       (warps, factor, 122880 if shared_mem is None else shared_mem))
             # Costmodel path should avoid extra BC<->MLIR conversion stages
             # to keep compile-only autotune routing lightweight and stable.
             if getattr(options, "enable_costmodel_backend", False):
@@ -2037,12 +2080,23 @@ class AscendBackend(BaseBackend):
                 stages["mlirbc"] = lambda src, metadata: linalg_to_bc_by_triton_mlir_opt(src, metadata, options)
                 # Step 2: Convert Bytecode back to MLIR text using bishengir-opt
                 stages["bcmlir"] = lambda src, metadata: bc_to_linalg_by_bishengir_opt(src, metadata, options)
-            if options.compile_on_910_95:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))
-            else:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_A2_A3(src, metadata, options))
+            compile_linalg = (linalg_to_bin_enable_npu_compile_910_95 if options.compile_on_910_95
+                              else linalg_to_bin_enable_npu_compile_A2_A3)
+
+            def compile_binary(src, metadata):
+                if metadata.get("short_copy_simt_selected"):
+                    simt_options = replace(options, compile_mode="simt_only", parallel_mode="simt",
+                                           force_simt_only=True, num_warps=metadata["num_warps"],
+                                           superblock_factor=metadata["superblock_factor"],
+                                           shared_mem_dynamic_size=metadata["shared_mem_dynamic_size"],
+                                           enable_auto_blockify=(True if metadata["superblock_factor"] > 1
+                                                                 else options.enable_auto_blockify))
+                    return ttir_to_npubin(_parse_ttir_text(src), metadata, simt_options)
+                if metadata.get("force_simt_only", False):
+                    return ttir_to_npubin(src, metadata, options)
+                return compile_linalg(src, metadata, options)
+
+            stages["npubin"] = compile_binary
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")
