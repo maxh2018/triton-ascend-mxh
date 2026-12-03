@@ -29,13 +29,14 @@ import shlex
 import subprocess
 import tempfile
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple
 
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
 from triton._C.libtriton.ascend import ir as ascend_ir
+from triton.backends.ascend.simt_short_vector import short_vector_program_count, short_vector_structure
 try:
     from triton._C.libtriton import distributed
 except ImportError:
@@ -1764,6 +1765,10 @@ class NPUOptions:
     # Optional runtime launch fact used by SuperBlock costing. Zero means the
     # frontend cannot provide a stable logical-program count for this compile.
     logical_program_count_hint: int = 0
+    # Host contract: logical programs have no inter-program dependencies
+    # and write disjoint output regions.
+    assume_short_vector_independent: bool = False
+    short_vector_simt_programs: int = 0
     physical_vector_core_count_hint: int = 0
     # Native AscendModel selection: Python only schedules the C++ passes.
     auto_simt_scope_mode: str = ""
@@ -1967,6 +1972,22 @@ class AscendBackend(BaseBackend):
             if options.shared_mem_dynamic_size is None:
                 object.__setattr__(options, "shared_mem_dynamic_size", 122880)
 
+    def get_launch_compile_options(self, grid, bound_args, options):
+        """Attach the eligible launch size before the JIT cache lookup."""
+        if (options.get("assume_short_vector_independent") is not True
+                or not self.target.arch.startswith("Ascend950PR")
+                or options.get("compile_mode") is not None
+                or os.environ.get("TRITON_ASCEND_COMPILE_MODE")
+                or options.get("force_simt_only") or options.get("force_simt_template")
+                or options.get("enable_auto_blockify") is False
+                or options.get("num_warps") not in (None, 4)
+                or options.get("superblock_factor") not in (None, 0, 8)
+                or options.get("shared_mem_dynamic_size") not in (None, 122880)):
+            return grid, {}
+        if callable(grid):
+            grid = grid(bound_args)
+        return grid, {"short_vector_simt_programs": short_vector_program_count(grid)}
+
     def parse_options(self, opts) -> Any:
         # TODO: get available targets when building options?
         if self.target.backend == "npu":
@@ -2030,19 +2051,46 @@ class AscendBackend(BaseBackend):
             if options.force_simt_only:
                 stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options))
                 return
-            stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options, named_ops=True)
+            short_vector_options = None
+            if (options.compile_on_910_95 and options.arch.startswith("Ascend950PR")
+                    and options.assume_short_vector_independent is True
+                    and short_vector_program_count((options.short_vector_simt_programs,))
+                    and options.compile_mode == "simd_simt_template"
+                    and not options.ir_override):
+                short_vector_options = replace(options, compile_mode="simt_only", num_warps=4, superblock_factor=8,
+                                               shared_mem_dynamic_size=None, enable_auto_blockify=True)
+                self.compile_mode_setup(short_vector_options)
+
+            def adapt_ttir(src, metadata):
+                if (short_vector_options is not None and short_vector_structure(src)[0] is None
+                        and not metadata.get("has_auto_blockify_blacklist_op")
+                        and not _get_auto_blockify_blacklist_reasons(str(src))):
+                    metadata.update(short_vector_simt_selected=True, compile_mode="simt_only", force_simt_only=True,
+                                    parallel_mode="simt", num_warps=short_vector_options.num_warps,
+                                    superblock_factor=short_vector_options.superblock_factor,
+                                    shared_mem_dynamic_size=short_vector_options.shared_mem_dynamic_size)
+                    return src
+                return ttir_to_linalg(src, metadata, options, named_ops=True)
+
+            stages["ttadapter"] = adapt_ttir
             # Support BC mode: convert Linalg IR to Bytecode format, then back to MLIR
             if options.use_bytecode:
-                # Step 1: Convert Linalg IR to Bytecode using triton-mlir-opt
-                stages["mlirbc"] = lambda src, metadata: linalg_to_bc_by_triton_mlir_opt(src, metadata, options)
-                # Step 2: Convert Bytecode back to MLIR text using bishengir-opt
-                stages["bcmlir"] = lambda src, metadata: bc_to_linalg_by_bishengir_opt(src, metadata, options)
-            if options.compile_on_910_95:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))
-            else:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_A2_A3(src, metadata, options))
+                stages["mlirbc"] = lambda src, meta: (src if meta.get("short_vector_simt_selected")
+                                                      else linalg_to_bc_by_triton_mlir_opt(src, meta, options))
+                stages["bcmlir"] = lambda src, meta: (src if meta.get("short_vector_simt_selected")
+                                                      else bc_to_linalg_by_bishengir_opt(src, meta, options))
+
+            compile_linalg = (linalg_to_bin_enable_npu_compile_910_95 if options.compile_on_910_95
+                              else linalg_to_bin_enable_npu_compile_A2_A3)
+
+            def compile_binary(src, metadata):
+                if metadata.get("short_vector_simt_selected"):
+                    return ttir_to_npubin(src, metadata, short_vector_options)
+                if metadata.get("force_simt_only", False):
+                    return ttir_to_npubin(src, metadata, options)
+                return compile_linalg(src, metadata, options)
+
+            stages["npubin"] = compile_binary
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")
