@@ -708,6 +708,12 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        launch_options_hook = getattr(backend, "get_launch_compile_options", None)
+        if launch_options_hook is not None:
+            grid, launch_options = launch_options_hook(grid, bound_args, options)
+            if launch_options:
+                options = {**options, **launch_options}
+                kwargs = {**kwargs, **launch_options}
 
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
