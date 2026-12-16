@@ -1056,6 +1056,12 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                 selectable = ["all_simt_only"]
             post_backend_scores = {}
             for candidate in selectable:
+                # mixed_simd_simt also executes SIMT scopes but is not evaluated
+                # with backend register-cliff / private-stack feedback; do not
+                # let a one-sided penalty on all_simt_only flip the winner to
+                # mixed_simd_simt.
+                if candidate == "mixed_simd_simt":
+                    continue
                 try:
                     score = float(complete_candidate_costs[candidate])
                 except (KeyError, TypeError, ValueError):
