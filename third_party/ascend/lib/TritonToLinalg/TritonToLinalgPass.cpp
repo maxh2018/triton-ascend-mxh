@@ -128,6 +128,29 @@ template <typename RangeT> static bool hasPointerFreeValues(RangeT values) {
 /// True when `op` sits inside an al.scope(vector_mode="simt"). The check is
 /// provenance-blind: hand-written and Route-Model-materialized scopes keep
 /// their native Triton operations for the backend's SIMT-VF pipeline.
+/// Translate the frontend Route Model contract into the native BiShengIR
+/// execution-region contract. `vector_mode` is intentionally the only
+/// attribute authored by TTIR producers, but the downstream mixed pipeline
+/// outlines a scope only when it carries the typed HIVM VF attributes.
+static void materializeSimtScopeExecutionContract(ModuleOp module) {
+  module.walk([&](scope::ScopeOp scopeOp) {
+    auto mode = mlir::ascend::simt_selection::getVectorMode(scopeOp);
+    if (!mode || mode.getValue() != "simt")
+      return;
+
+    OpBuilder builder(scopeOp);
+    scopeOp->removeAttr("noinline");
+    scopeOp.setNoInline(true);
+    scopeOp->setAttr("outline", builder.getUnitAttr());
+    scopeOp->setAttr(hivm::TFuncCoreTypeAttr::name,
+                     hivm::TFuncCoreTypeAttr::get(module.getContext(),
+                                                  hivm::TFuncCoreType::AIV));
+    scopeOp->setAttr(
+        hivm::VFModeAttr::name,
+        hivm::VFModeAttr::get(module.getContext(), hivm::VFMode::SIMT));
+  });
+}
+
 static bool isInsideSimtScope(Operation *op) {
   return mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt");
 }
@@ -2078,6 +2101,8 @@ TritonToLinalgPass::processPtrBroadcastOperations(ModuleOp moduleOp) {
   target.addLegalOp<triton::SplatOp>();
   target.addLegalOp<triton::AddPtrOp>();
   target.addDynamicallyLegalOp<triton::BroadcastOp>([](triton::BroadcastOp op) {
+    if (isInsideSimtScope(op))
+      return true;
     auto resultType = dyn_cast<RankedTensorType>(op.getType());
     HoistBroadcast::BroadcastHoister hoister(op);
     return !(isa<triton::PointerType>(resultType.getElementType()) &&
@@ -2165,6 +2190,7 @@ void TritonToLinalgPass::runOnOperation() {
   }
 
   auto moduleOp = getOperation();
+  materializeSimtScopeExecutionContract(moduleOp);
 
   // Remember whether the input carries concrete source locations before
   // conversion creates helper operations with synthetic NameLocs. If Triton

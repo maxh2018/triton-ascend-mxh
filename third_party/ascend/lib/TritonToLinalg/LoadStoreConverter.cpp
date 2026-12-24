@@ -21,6 +21,7 @@
  */
 
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
+#include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "Utils/PtrAnalysisUtils.h"
@@ -266,6 +267,8 @@ LogicalResult scalarizeIndirectAccess(OpTy op, IRRewriter &rewriter) {
 LogicalResult scalarizeIndirectAccesses(ModuleOp module) {
   SmallVector<Operation *> accesses;
   module.walk([&](Operation *op) {
+    if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+      return;
     if (isa<triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp,
             triton::AtomicCASOp>(op))
       accesses.push_back(op);
