@@ -5191,8 +5191,8 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
         return true;
     return false;
   };
-  const bool hasUnlowerableSimdMaskedLoadedIndexVector =
-      llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
+  auto stageHasUnlowerableSimdMaskedLoadedIndexVector =
+      [](const LogicalStageCost &stage) {
         // All-D GM stages support masked scalar-loop SIMD lowering, and
         // partial-continuous tile stages lower via contiguous row DMA loops.
         // Keep the historical row-coalescing protection for other stage kinds:
@@ -5213,20 +5213,14 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
               }
               return elements > 1;
             });
-      });
+      };
+  const bool hasUnlowerableSimdMaskedLoadedIndexVector = llvm::any_of(
+      costTable.stages, stageHasUnlowerableSimdMaskedLoadedIndexVector);
   auto buildPlan = [&](StageKernelRouteKind kind, int64_t factor,
                        int64_t subblocks = 1) -> StageRoutePlan {
     StageRoutePlan plan;
     plan.candidate = kind;
     plan.routeSuperblockFactor = factor;
-    // Row coalescing can turn a scalar, loaded-index access into a masked
-    // vector gather.
-    if (kind == StageKernelRouteKind::Mixed &&
-        hasUnlowerableSimdMaskedLoadedIndexVector) {
-      plan.ineligibilityReason = "masked_loaded_index_vector_gather_not_"
-                                 "materializable_in_simd_backend";
-      return plan;
-    }
     struct MixedChoice {
       const StageImplementationCost *simd = nullptr;
       const StageImplementationCost *simt = nullptr;
@@ -5249,6 +5243,11 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
       } else {
         const StageImplementationCost *simd =
             findImplementation(stage, StageMode::SIMD, 1, false);
+        // A masked loaded-index vector gather cannot lower on the SIMD path;
+        // Mixed may still admit the kernel if every such stage offloads to a
+        // materializable local SIMT scope.
+        if (stageHasUnlowerableSimdMaskedLoadedIndexVector(stage))
+          simd = nullptr;
         // Enumerate CV and vector-only Mixed contexts separately. A candidate
         // cannot borrow a half-LB price after removing its last Cube stage.
         if (costTable.cvAivSubblocks > 1 && subblocks == 1 &&

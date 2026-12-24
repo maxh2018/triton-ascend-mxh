@@ -334,6 +334,19 @@ static Value rebuildPureTensorExprInScope(
     return res;
   }
 
+  if ((name == "tt.reshape" || name == "tt.trans") &&
+      def->getNumOperands() == 1) {
+    Value src = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
+                                             scopeBody, /*swapAxes2D=*/false,
+                                             cache);
+    auto newShape = mapShape(origTensorTy.getShape());
+    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
+    Value res =
+        createGenericOp(b, loc, name, newTy, src, def->getAttrs())->getResult(0);
+    cache[origVal] = res;
+    return res;
+  }
+
   // Pure elementwise integer/index/boolean ops.
   if (name == "arith.addi" || name == "arith.subi" || name == "arith.muli" ||
       name == "arith.extsi" || name == "arith.extui" ||
