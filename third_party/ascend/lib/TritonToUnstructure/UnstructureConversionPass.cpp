@@ -795,10 +795,8 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   // backend's SIMT-VF pipeline (OutlineScope -> HIVMToTritonGPU -> Triton
   // lowering) digests tt.load/tt.store directly, so the interior must keep
   // its Triton memory ops and no unstructured rewrite may happen here.
-  // The exit is provenance-blind: hand-written and model-materialized
-  // scopes take the same native path.
   if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
-    return failure();
+    return success();
 
   if (!ptrType || op->hasAttr(ConverterUtils::discreteAttrName))
     return failure();
@@ -1410,7 +1408,8 @@ template <typename OpTy>
 static LogicalResult lowerMemoryAccess(OpTy op, bool forceScalarize,
                                        PatternRewriter &rewriter) {
   if (!resolvePtrTensorType(op.getPtr()) ||
-      op->hasAttr(ConverterUtils::discreteAttrName))
+      op->hasAttr(ConverterUtils::discreteAttrName) ||
+      mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
     return success();
   rewriter.setInsertionPoint(op);
   FailureOr<mlir::triton::ptr::PtrInfo> info = failure();
