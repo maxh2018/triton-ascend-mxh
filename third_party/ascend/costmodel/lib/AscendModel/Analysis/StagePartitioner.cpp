@@ -1537,6 +1537,53 @@ inferTensorAffineStrides(Value value, unsigned depth = 0,
     return input;
   }
 
+  if (name == "tt.reshape" && definition->getNumOperands() == 1) {
+    auto allowReorder = definition->getAttrOfType<BoolAttr>("allow_reorder");
+    auto inputType =
+        dyn_cast<RankedTensorType>(definition->getOperand(0).getType());
+    if ((!allowReorder || !allowReorder.getValue()) && inputType &&
+        inputType.hasStaticShape()) {
+      llvm::SmallVector<int64_t, 4> inNonUnit, outNonUnit;
+      for (int64_t axis = 0; axis < inputType.getRank(); ++axis)
+        if (inputType.getDimSize(axis) != 1)
+          inNonUnit.push_back(axis);
+      for (int64_t axis = 0; axis < rank; ++axis)
+        if (outputType.getDimSize(axis) != 1)
+          outNonUnit.push_back(axis);
+      bool singletonOnly = inNonUnit.size() == outNonUnit.size();
+      for (size_t k = 0; singletonOnly && k < inNonUnit.size(); ++k)
+        singletonOnly = inputType.getDimSize(inNonUnit[k]) ==
+                        outputType.getDimSize(outNonUnit[k]);
+      if (singletonOnly) {
+        auto input =
+            inferTensorAffineStrides(definition->getOperand(0), depth + 1);
+        if (input && static_cast<int64_t>(input->size()) == inputType.getRank()) {
+          TensorAffineStrides result(rank, int64_t(0));
+          for (size_t k = 0; k < inNonUnit.size(); ++k)
+            result[outNonUnit[k]] = (*input)[inNonUnit[k]];
+          return result;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (name == "tt.trans" && definition->getNumOperands() == 1) {
+    auto order = definition->getAttrOfType<DenseI32ArrayAttr>("order");
+    auto input = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
+    if (!order || static_cast<int64_t>(order.size()) != rank || !input ||
+        static_cast<int64_t>(input->size()) != rank)
+      return std::nullopt;
+    TensorAffineStrides result(rank);
+    for (int64_t axis = 0; axis < rank; ++axis) {
+      int32_t srcAxis = order[axis];
+      if (srcAxis < 0 || srcAxis >= rank)
+        return std::nullopt;
+      result[axis] = (*input)[srcAxis];
+    }
+    return result;
+  }
+
   auto combine = [&](bool subtract) -> std::optional<TensorAffineStrides> {
     if (definition->getNumOperands() != 2)
       return makeUnknownTensorStrides(outputType);

@@ -374,6 +374,55 @@ static SmallVector<AxisTerm> getAxisTerms(Value value, unsigned depth = 0) {
       }
     return result;
   }
+  if (name == "tt.reshape" && producer->getNumOperands() == 1 && rank > 0) {
+    auto allowReorder = producer->getAttrOfType<BoolAttr>("allow_reorder");
+    auto input =
+        dyn_cast<RankedTensorType>(producer->getOperand(0).getType());
+    auto output = dyn_cast<RankedTensorType>(value.getType());
+    if ((!allowReorder || !allowReorder.getValue()) && input && output &&
+        input.hasStaticShape() && output.hasStaticShape()) {
+      SmallVector<size_t, 4> inNonUnit, outNonUnit;
+      for (int64_t i = 0; i < input.getRank(); ++i)
+        if (input.getDimSize(i) != 1)
+          inNonUnit.push_back(static_cast<size_t>(i));
+      for (int64_t i = 0; i < output.getRank(); ++i)
+        if (output.getDimSize(i) != 1)
+          outNonUnit.push_back(static_cast<size_t>(i));
+      bool singletonOnly = inNonUnit.size() == outNonUnit.size();
+      for (size_t k = 0; singletonOnly && k < inNonUnit.size(); ++k)
+        singletonOnly =
+            input.getDimSize(inNonUnit[k]) == output.getDimSize(outNonUnit[k]);
+      if (singletonOnly) {
+        auto source = getAxisTerms(producer->getOperand(0), depth + 1);
+        if (source.size() == static_cast<size_t>(input.getRank())) {
+          for (size_t i = 0; i < rank; ++i) {
+            result[i].opaque = false;
+            result[i].reason = "reshaped_unit_axis";
+          }
+          for (size_t k = 0; k < inNonUnit.size(); ++k)
+            result[outNonUnit[k]] = source[inNonUnit[k]];
+          return result;
+        }
+      }
+    }
+  }
+  if (name == "tt.trans" && producer->getNumOperands() == 1 && rank > 0) {
+    auto order = producer->getAttrOfType<DenseI32ArrayAttr>("order");
+    auto source = getAxisTerms(producer->getOperand(0), depth + 1);
+    if (order && order.size() == rank && source.size() == rank) {
+      bool valid = true;
+      for (size_t i = 0; i < rank; ++i) {
+        int32_t srcAxis = order[i];
+        if (srcAxis < 0 || static_cast<size_t>(srcAxis) >= rank) {
+          valid = false;
+          break;
+        }
+        result[i] = source[static_cast<size_t>(srcAxis)];
+      }
+      if (valid)
+        return result;
+    }
+  }
   if ((name == "arith.extsi" || name == "arith.extui" ||
        name == "arith.index_cast") &&
       producer->getNumOperands() == 1) {
