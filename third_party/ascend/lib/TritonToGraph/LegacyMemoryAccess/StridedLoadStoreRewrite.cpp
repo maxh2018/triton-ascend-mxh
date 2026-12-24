@@ -1314,6 +1314,13 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
   auto loc = op.getLoc();
   (void)loc;
 
+  // An al.scope(vector_mode="simt") region keeps its native Triton memory
+  // ops; the backend's SIMT-VF pipeline lowers the region directly.  The
+  // exit is provenance-blind: hand-written and model-materialized scopes
+  // take the same native path.
+  if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+    return failure();
+
   // In model-controlled compilation, only operations inside the selected
   // local SIMT scope may use this fast path.
   if (mlir::ascend::simt_selection::isModelControlled(op) &&
@@ -1366,6 +1373,13 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
 
 LogicalResult StoreConverter::matchAndRewrite(triton::StoreOp op,
                                               PatternRewriter &rewriter) const {
+  // An al.scope(vector_mode="simt") region keeps its native Triton memory
+  // ops; the backend's SIMT-VF pipeline lowers the region directly.  The
+  // exit is provenance-blind: hand-written and model-materialized scopes
+  // take the same native path.
+  if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+    return failure();
+
   if (mlir::ascend::simt_selection::isModelControlled(op) &&
       !mlir::ascend::simt_selection::shouldUseSimtTemplate(
           op, /*legacyForceSimt=*/false))

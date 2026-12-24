@@ -1361,6 +1361,8 @@ bool checkStructureAnnotated(Operation *op, RewriterBase &rewriter) {
 }
 
 bool isDistributedTypeCustomOp(Operation *op) {
+  if (!op)
+    return false;
   return op->hasAttr("hivm.is_distributed") &&
          (llvm::isa<hivm::CustomOp>(op) || llvm::isa<hivm::CustomMacroOp>(op));
 }
