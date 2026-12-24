@@ -155,6 +155,33 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
       }
       return -1;
     }
+    if (name == "tt.reshape" && def->getNumOperands() == 1) {
+      auto outTy = dyn_cast<RankedTensorType>(cur.getType());
+      Value inner = def->getOperand(0);
+      while (Operation *innerDef = inner.getDefiningOp()) {
+        llvm::StringRef innerName = innerDef->getName().getStringRef();
+        if ((innerName == "arith.extsi" || innerName == "arith.extui" ||
+             innerName == "tt.expand_dims") &&
+            innerDef->getNumOperands() == 1) {
+          inner = innerDef->getOperand(0);
+          continue;
+        }
+        if (innerName == "tt.make_range" && outTy && outTy.getRank() == 2) {
+          auto sAttr = innerDef->getAttrOfType<IntegerAttr>("start");
+          auto eAttr = innerDef->getAttrOfType<IntegerAttr>("end");
+          if (!sAttr || !eAttr)
+            return -1;
+          start = sAttr.getInt();
+          end = eAttr.getInt();
+          if (outTy.getDimSize(1) == 1 && outTy.getDimSize(0) == (end - start))
+            return 0;
+          if (outTy.getDimSize(0) == 1 && outTy.getDimSize(1) == (end - start))
+            return 1;
+        }
+        return -1;
+      }
+      return -1;
+    }
     if (name == "tt.expand_dims" && def->getNumOperands() == 1) {
       auto axisAttr = def->getAttrOfType<IntegerAttr>("axis");
       if (!axisAttr)
@@ -336,6 +363,21 @@ static Value rebuildPureTensorExprInScope(
 
   if ((name == "tt.reshape" || name == "tt.trans") &&
       def->getNumOperands() == 1) {
+    // Eliminate [1, N] <-> [N, 1] reshapes/transposes (e.g. from ImplicitPermute)
+    // by rebuilding the producer directly in the target singleton orientation.
+    // BiShengIR HIVMToTritonGPU crashes on tt.reshape inside outlined SIMT scopes
+    // when the enclosing tile is non-square (e.g. 128x64 or 64x256).
+    auto srcTy = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
+    if (srcTy && srcTy.hasStaticShape() && srcTy.getRank() == 2 &&
+        origTensorTy.getRank() == 2 &&
+        srcTy.getDimSize(0) == origTensorTy.getDimSize(1) &&
+        srcTy.getDimSize(1) == origTensorTy.getDimSize(0) &&
+        (srcTy.getDimSize(0) == 1 || srcTy.getDimSize(1) == 1)) {
+      Value res = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
+                                               scopeBody, !swapAxes2D, cache);
+      cache[origVal] = res;
+      return res;
+    }
     Value src = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
                                              scopeBody, /*swapAxes2D=*/false,
                                              cache);
@@ -423,6 +465,30 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     DecomposedPtrChain chain = decomposePtrChain(origPtr);
     if (!chain.valid)
       continue;
+
+    // Flatten top-level arith.addi inside tensorOffsets (e.g. ImplicitPermute
+    // folds two addptrs into addptr(base, addi(range_bcast, row_bcast))).
+    SmallVector<Value, 4> flatTensorOffsets;
+    SmallVector<Value, 4> offsetWorklist(chain.tensorOffsets.rbegin(),
+                                         chain.tensorOffsets.rend());
+    while (!offsetWorklist.empty()) {
+      Value off = offsetWorklist.pop_back_val();
+      Operation *def = off.getDefiningOp();
+      if (def && def->getName().getStringRef() == "arith.addi" &&
+          def->getNumOperands() == 2) {
+        offsetWorklist.push_back(def->getOperand(1));
+        offsetWorklist.push_back(def->getOperand(0));
+        continue;
+      }
+      if (def && def->getName().getStringRef() == "tt.splat" &&
+          def->getNumOperands() == 1 &&
+          !isa<RankedTensorType>(def->getOperand(0).getType())) {
+        chain.scalarOffsets.push_back(def->getOperand(0));
+        continue;
+      }
+      flatTensorOffsets.push_back(off);
+    }
+    chain.tensorOffsets = std::move(flatTensorOffsets);
 
     SmallVector<int64_t, 4> origShape(origPtrTy.getShape().begin(),
                                       origPtrTy.getShape().end());
@@ -628,12 +694,16 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     if (!canTranspose) {
       for (unsigned opIdx = 0; opIdx < newOperands.size(); ++opIdx)
         memOp->setOperand(opIdx, newOperands[opIdx]);
+      memOp->removeAttr("ImplicitPermuteHandled");
+      memOp->removeAttr("SimdDiscreteMask");
     } else {
       auto origResTy = cast<RankedTensorType>(memOp->getResult(0).getType());
       auto newResTy =
           RankedTensorType::get(loadShape, origResTy.getElementType());
       Operation *newLoad = createGenericOp(b, loc, "tt.load", newResTy,
                                            newOperands, memOp->getAttrs());
+      newLoad->removeAttr("ImplicitPermuteHandled");
+      newLoad->removeAttr("SimdDiscreteMask");
       for (unsigned retIdx : returnOperandIndices) {
         returnOp->setOperand(retIdx, newLoad->getResult(0));
         transposedReturnOrigTypes[retIdx] = origResTy;
@@ -853,6 +923,140 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
   if (materialized == 0)
     return module.emitError(
         "mixed_simd_simt has no materializable local SIMT scope");
+
+  // Fuse consecutive local SIMT scopes in the same block separated only by
+  // independent pure ops (e.g. tt.trans emitted by ImplicitPermute between K
+  // and V gathers), moving those pure ops right after the fused scope.
+  auto isLocalSimtScopeOp = [](Operation *op) -> bool {
+    if (!op || op->getName().getStringRef() != "scope.scope" ||
+        op->getNumRegions() != 1 || op->getRegion(0).empty())
+      return false;
+    auto mode = getVectorMode(op);
+    return mode && mode.getValue() == "simt";
+  };
+  auto isPurePostScopeOp = [](Operation *op) -> bool {
+    if (!op || op->getNumRegions() != 0 ||
+        op->hasTrait<OpTrait::IsTerminator>())
+      return false;
+    llvm::StringRef n = op->getName().getStringRef();
+    return n == "tt.trans" || n == "tt.reshape" || n == "tt.expand_dims" ||
+           n == "tt.broadcast" || n == "tt.splat" || n == "arith.constant" ||
+           n == "arith.extsi" || n == "arith.extui" || n == "arith.trunci" ||
+           n == "arith.addi" || n == "arith.subi" || n == "arith.muli" ||
+           n == "tt.addptr";
+  };
+  auto opDependsOnSet = [](Operation *root,
+                           const DenseSet<Operation *> &producers) -> bool {
+    bool depends = false;
+    root->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        if (Operation *def = operand.getDefiningOp();
+            def && producers.contains(def)) {
+          depends = true;
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    });
+    return depends;
+  };
+
+  module.walk([&](Block *block) {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (Operation &op : *block) {
+        if (!isLocalSimtScopeOp(&op))
+          continue;
+        Operation *scopeA = &op;
+        auto factorA =
+            scopeA->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
+        SmallVector<Operation *, 8> between;
+        Operation *scopeB = nullptr;
+        for (Operation *cur = scopeA->getNextNode(); cur;
+             cur = cur->getNextNode()) {
+          if (isLocalSimtScopeOp(cur)) {
+            auto factorB =
+                cur->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
+            if (factorA == factorB)
+              scopeB = cur;
+            break;
+          }
+          if (!isPurePostScopeOp(cur))
+            break;
+          between.push_back(cur);
+        }
+        if (!scopeB)
+          continue;
+
+        DenseSet<Operation *> priorOps;
+        priorOps.insert(scopeA);
+        for (Operation *bOp : between)
+          priorOps.insert(bOp);
+        if (opDependsOnSet(scopeB, priorOps))
+          continue;
+
+        // Sink intervening pure ops (e.g. tt.trans of scopeA) right after
+        // scopeB, then merge scopeA + scopeB into one scope.scope.
+        Block &bodyA = scopeA->getRegion(0).front();
+        Block &bodyB = scopeB->getRegion(0).front();
+        Operation *retA = &bodyA.back();
+        Operation *retB = &bodyB.back();
+        if (retA->getName().getStringRef() != "scope.return" ||
+            retB->getName().getStringRef() != "scope.return")
+          continue;
+
+        SmallVector<Value, 4> combinedReturns;
+        SmallVector<Type, 4> combinedTypes;
+        for (Value v : retA->getOperands()) {
+          combinedReturns.push_back(v);
+          combinedTypes.push_back(v.getType());
+        }
+        for (Value v : retB->getOperands()) {
+          combinedReturns.push_back(v);
+          combinedTypes.push_back(v.getType());
+        }
+
+        OpBuilder builder(scopeA);
+        OperationState fusedState(scopeA->getLoc(), "scope.scope");
+        fusedState.addTypes(combinedTypes);
+        fusedState.addAttributes(scopeA->getAttrs());
+        fusedState.addRegion();
+        Operation *fused = builder.create(fusedState);
+        Block *fusedBody = new Block();
+        fused->getRegion(0).push_back(fusedBody);
+
+        for (Operation &inner : llvm::make_early_inc_range(bodyA))
+          if (&inner != retA)
+            inner.moveBefore(fusedBody, fusedBody->end());
+        for (Operation &inner : llvm::make_early_inc_range(bodyB))
+          if (&inner != retB)
+            inner.moveBefore(fusedBody, fusedBody->end());
+
+        OpBuilder retBuilder = OpBuilder::atBlockEnd(fusedBody);
+        createGenericOp(retBuilder, scopeA->getLoc(), "scope.return", {},
+                        combinedReturns);
+
+        const unsigned numA = scopeA->getNumResults();
+        for (unsigned idx = 0; idx < numA; ++idx)
+          scopeA->getResult(idx).replaceAllUsesWith(fused->getResult(idx));
+        for (unsigned idx = 0; idx < scopeB->getNumResults(); ++idx)
+          scopeB->getResult(idx).replaceAllUsesWith(
+              fused->getResult(numA + idx));
+
+        Operation *insertAfter = fused;
+        for (Operation *bOp : between) {
+          bOp->moveAfter(insertAfter);
+          insertAfter = bOp;
+        }
+        scopeB->erase();
+        scopeA->erase();
+        changed = true;
+        break;
+      }
+    }
+  });
+
   return success();
 }
 
