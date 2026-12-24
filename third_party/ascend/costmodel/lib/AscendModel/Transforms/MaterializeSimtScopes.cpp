@@ -224,16 +224,33 @@ static Value ensureIntType(OpBuilder &b, Location loc, Value val,
     if (!elemInt || elemInt == targetIntTy)
       return val;
     auto dstTy = RankedTensorType::get(tensorTy.getShape(), targetIntTy);
-    if (elemInt.getWidth() < targetIntTy.getWidth())
+    if (elemInt.getWidth() < targetIntTy.getWidth()) {
+      if (Operation *def = val.getDefiningOp();
+          def && def->getName().getStringRef() == "arith.trunci" &&
+          def->getNumOperands() == 1 && def->getOperand(0).getType() == dstTy)
+        return def->getOperand(0);
       return createGenericOp(b, loc, "arith.extsi", dstTy, val)->getResult(0);
+    }
     return createGenericOp(b, loc, "arith.trunci", dstTy, val)->getResult(0);
   }
   if (auto elemInt = dyn_cast<IntegerType>(curTy)) {
     if (elemInt == targetIntTy)
       return val;
-    if (elemInt.getWidth() < targetIntTy.getWidth())
+    if (elemInt.getWidth() < targetIntTy.getWidth()) {
+      if (Operation *def = val.getDefiningOp();
+          def && def->getName().getStringRef() == "arith.trunci" &&
+          def->getNumOperands() == 1 &&
+          def->getOperand(0).getType() == targetIntTy)
+        return def->getOperand(0);
+      if (Operation *def = val.getDefiningOp();
+          def && def->getName().getStringRef() == "arith.index_cast" &&
+          def->getNumOperands() == 1 && def->getOperand(0).getType().isIndex())
+        return createGenericOp(b, loc, "arith.index_cast", targetIntTy,
+                               def->getOperand(0))
+            ->getResult(0);
       return createGenericOp(b, loc, "arith.extsi", targetIntTy, val)
           ->getResult(0);
+    }
     return createGenericOp(b, loc, "arith.trunci", targetIntTy, val)
         ->getResult(0);
   }
@@ -452,6 +469,26 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
   DenseMap<unsigned, RankedTensorType> transposedReturnOrigTypes;
   SmallVector<Operation *, 4> opsToErase;
 
+  // Unify offset integer bitwidth across all memory ops inside the same fused
+  // SIMT scope so shared row/column offsets CSE cleanly instead of materializing
+  // duplicate i32 + i64 offset tensors (which increases register pressure and
+  // causes stack spills on wide tiles like 64x256).
+  unsigned scopeMaxWidth = 32;
+  for (Operation *memOp : memOps) {
+    if (memOp->getNumOperands() < 1)
+      continue;
+    DecomposedPtrChain preChain = decomposePtrChain(memOp->getOperand(0));
+    if (!preChain.valid)
+      continue;
+    for (Value sOff : preChain.scalarOffsets)
+      if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
+        scopeMaxWidth = std::max(scopeMaxWidth, intTy.getWidth());
+    for (Value tOff : preChain.tensorOffsets)
+      if (auto tTy = dyn_cast<RankedTensorType>(tOff.getType()))
+        if (auto intTy = dyn_cast<IntegerType>(tTy.getElementType()))
+          scopeMaxWidth = std::max(scopeMaxWidth, intTy.getWidth());
+  }
+
   for (Operation *memOp : memOps) {
     llvm::StringRef name = memOp->getName().getStringRef();
     bool isLoad = (name == "tt.load");
@@ -533,9 +570,9 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     if (canTranspose)
       std::swap(loadShape[0], loadShape[1]);
 
-    // Determine unified integer offset bitwidth (i64 if any offset is i64, else
-    // i32).
-    unsigned maxWidth = 32;
+    // Use the scope-unified integer offset bitwidth (i64 if any op in the
+    // fused scope uses i64, else i32) so shared offsets CSE across loads.
+    unsigned maxWidth = scopeMaxWidth;
     for (Value sOff : chain.scalarOffsets)
       if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
         maxWidth = std::max(maxWidth, intTy.getWidth());
@@ -1051,6 +1088,7 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
         }
         scopeB->erase();
         scopeA->erase();
+        canonicalizeSimtScopeMemoryOps(fused);
         changed = true;
         break;
       }
