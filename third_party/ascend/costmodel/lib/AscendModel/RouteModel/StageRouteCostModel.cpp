@@ -5281,30 +5281,76 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
     }
     if (kind == StageKernelRouteKind::Mixed) {
       {
-        // A Mixed route currently materializes exactly one local SIMT scope.
-        size_t bestSimtIndex = mixedChoices.size();
+        // Evaluate legal Mixed SIMT-scope subsets: every single-stage offload
+        // plus multi-stage subsets (all non-empty subsets when <= 4 SIMT
+        // candidates, otherwise singletons + greedy profitable subset).
+        llvm::SmallVector<size_t, 8> simtCandidates;
+        for (size_t index = 0; index < mixedChoices.size(); ++index)
+          if (mixedChoices[index].simt)
+            simtCandidates.push_back(index);
+
+        std::vector<llvm::SmallVector<bool, 16>> candidateMasks;
+        auto addMask = [&](const llvm::SmallVector<bool, 16> &mask) {
+          if (llvm::none_of(mask, [](bool v) { return v; }))
+            return;
+          for (const auto &existing : candidateMasks)
+            if (existing == mask)
+              return;
+          candidateMasks.push_back(mask);
+        };
+
+        if (simtCandidates.size() <= 4) {
+          const size_t maskLimit = size_t(1) << simtCandidates.size();
+          for (size_t bits = 1; bits < maskLimit; ++bits) {
+            llvm::SmallVector<bool, 16> mask(mixedChoices.size(), false);
+            for (size_t b = 0; b < simtCandidates.size(); ++b)
+              if (bits & (size_t(1) << b))
+                mask[simtCandidates[b]] = true;
+            addMask(mask);
+          }
+        } else {
+          for (size_t idx : simtCandidates) {
+            llvm::SmallVector<bool, 16> mask(mixedChoices.size(), false);
+            mask[idx] = true;
+            addMask(mask);
+          }
+          llvm::SmallVector<bool, 16> greedy(mixedChoices.size(), false);
+          for (size_t idx : simtCandidates)
+            if (mixedChoices[idx].simtCycles < mixedChoices[idx].simdCycles)
+              greedy[idx] = true;
+          addMask(greedy);
+        }
+
+        llvm::SmallVector<bool, 16> bestMask;
         double bestTotal = std::numeric_limits<double>::infinity();
-        for (size_t simtIndex = 0; simtIndex < mixedChoices.size();
-             ++simtIndex) {
-          const MixedChoice &simtChoice = mixedChoices[simtIndex];
-          if (!simtChoice.simt)
-            continue;
-          double candidateTotal = simtChoice.simtCycles;
+        const bool haveRuntimeSchedule =
+            costTable.logicalProgramCountHint > 0 &&
+            costTable.physicalCoreCountHint > 0;
+
+        for (const auto &mask : candidateMasks) {
+          double candidateTotal = 0.0;
           bool candidateLegal = mixedChoices.size() > 1;
+          size_t simdCount = 0;
+          size_t simtCount = 0;
           StageRoutePlan trial;
           trial.candidate = kind;
           trial.routeSuperblockFactor = factor;
           for (size_t index = 0; index < mixedChoices.size(); ++index) {
             const MixedChoice &choice = mixedChoices[index];
+            const bool useSimt = mask[index];
             const StageImplementationCost *selected =
-                index == simtIndex ? choice.simt : choice.simd;
+                useSimt ? choice.simt : choice.simd;
             if (!selected) {
               candidateLegal = false;
               break;
             }
+            if (useSimt)
+              ++simtCount;
+            else
+              ++simdCount;
             const double selectedCycles =
-                index == simtIndex ? choice.simtCycles : choice.simdCycles;
-            candidateTotal += index == simtIndex ? 0.0 : choice.simdCycles;
+                useSimt ? choice.simtCycles : choice.simdCycles;
+            candidateTotal += selectedCycles;
             trial.implementations.push_back(selected->implementation);
             trial.scopeHandoffCycles.push_back(
                 selectedCycles - mixedBodyStageCost(costTable.stages[index],
@@ -5312,13 +5358,9 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
                                                     scopeHandoff));
             trial.logicalStageCycles.push_back(selectedCycles);
           }
+          candidateLegal &= (simdCount > 0 && simtCount > 0);
           candidateLegal &=
               subblocks == (hasCube(trial) ? costTable.cvAivSubblocks : 1);
-          // Rank with the SAME parent Q for SIMD and local SIMT. CV1:2 has
-          // already partitioned the SIMT payload; it must not divide Q again.
-          const bool haveRuntimeSchedule =
-              costTable.logicalProgramCountHint > 0 &&
-              costTable.physicalCoreCountHint > 0;
           if (haveRuntimeSchedule && candidateLegal)
             candidateTotal =
                 applyRuntimeSchedule(trial, costTable, scopeHandoff)
@@ -5326,10 +5368,10 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
                     : std::numeric_limits<double>::infinity();
           if (candidateLegal && candidateTotal < bestTotal) {
             bestTotal = candidateTotal;
-            bestSimtIndex = simtIndex;
+            bestMask = mask;
           }
         }
-        if (bestSimtIndex == mixedChoices.size()) {
+        if (bestMask.empty()) {
           StageRoutePlan invalid;
           invalid.candidate = kind;
           return invalid;
@@ -5341,10 +5383,11 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
         plan.totalCycles = 0.0;
         for (size_t index = 0; index < mixedChoices.size(); ++index) {
           const MixedChoice &choice = mixedChoices[index];
+          const bool useSimt = bestMask[index];
           const StageImplementationCost *selected =
-              index == bestSimtIndex ? choice.simt : choice.simd;
+              useSimt ? choice.simt : choice.simd;
           const double selectedCycles =
-              index == bestSimtIndex ? choice.simtCycles : choice.simdCycles;
+              useSimt ? choice.simtCycles : choice.simdCycles;
           plan.implementations.push_back(selected->implementation);
           plan.scopeHandoffCycles.push_back(
               selectedCycles - mixedBodyStageCost(costTable.stages[index],

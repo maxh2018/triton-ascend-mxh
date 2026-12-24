@@ -4451,11 +4451,34 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
         root->walk([&](Operation *nested) { inside.insert(nested); });
       }
 
+      auto resolveCanonicalCapturedValue = [](Value value) -> Value {
+        Value cur = value;
+        for (unsigned depth = 0; depth < 8; ++depth) {
+          Operation *def = cur.getDefiningOp();
+          if (!def)
+            return cur;
+          llvm::StringRef name = def->getName().getStringRef();
+          if (name == "arith.constant" || name == "tt.make_range")
+            return Value();
+          if ((name == "tt.broadcast" || name == "tt.expand_dims" ||
+               name == "arith.extsi" || name == "arith.extui" ||
+               name == "arith.trunci") &&
+              def->getNumOperands() == 1) {
+            cur = def->getOperand(0);
+            continue;
+          }
+          return cur;
+        }
+        return cur;
+      };
+
       llvm::SetVector<Value> captured;
       for (Operation *operation : inside)
         for (Value operand : operation->getOperands())
-          if (!isValueDefinedInside(operand, inside))
-            captured.insert(operand);
+          if (!isValueDefinedInside(operand, inside)) {
+            if (Value canonical = resolveCanonicalCapturedValue(operand))
+              captured.insert(canonical);
+          }
 
       llvm::SetVector<Value> returned;
       for (Operation *root : roots) {
@@ -4832,10 +4855,32 @@ static llvm::Error deriveStageDependencies(PartitionLoops &loops,
   return llvm::Error::success();
 }
 
+static bool isPureIndirectAddressOrMaskOp(Operation *op) {
+  if (!op || op->getNumRegions() != 0 ||
+      op->hasTrait<OpTrait::IsTerminator>() ||
+      op->hasTrait<OpTrait::IsIsolatedFromAbove>())
+    return false;
+  const llvm::StringRef name = op->getName().getStringRef();
+  return name == "arith.constant" || name == "arith.addi" ||
+         name == "arith.subi" || name == "arith.muli" ||
+         name == "arith.divsi" || name == "arith.divui" ||
+         name == "arith.remsi" || name == "arith.remui" ||
+         name == "arith.extsi" || name == "arith.extui" ||
+         name == "arith.trunci" || name == "arith.cmpi" ||
+         name == "arith.andi" || name == "arith.ori" ||
+         name == "arith.xori" || name == "arith.maxsi" ||
+         name == "arith.minsi" || name == "arith.select" ||
+         name == "tt.addptr" || name == "tt.splat" ||
+         name == "tt.broadcast" || name == "tt.expand_dims" ||
+         name == "tt.make_range" || name == "tt.reshape" ||
+         name == "tt.bitcast";
+}
+
 static llvm::Expected<std::vector<int64_t>>
 buildAnchorGroups(PartitionLoops &loops, const ProgramStructure &structure,
                   const SimtAnchorPlan &anchorPlan) {
   std::vector<int64_t> groups(structure.rootOperations.size(), -1);
+  llvm::DenseMap<int64_t, bool> isIndirectMemGroup;
   int64_t nextGroup = 0;
   for (const SimtAnchorDescriptor &anchor : anchorPlan.anchors) {
     if (!anchor.materializable)
@@ -4879,8 +4924,95 @@ buildAnchorGroups(PartitionLoops &loops, const ProgramStructure &structure,
     }
     if (group < 0)
       group = nextGroup++;
+    const bool indirectAnchor =
+        anchor.kind == SimtAnchorKind::LoadedIndexDependentMemory &&
+        anchor.operation &&
+        (anchor.operation->getName().getStringRef() == "tt.load" ||
+         anchor.operation->getName().getStringRef() == "tt.store");
+    auto it = isIndirectMemGroup.find(group);
+    if (it == isIndirectMemGroup.end())
+      isIndirectMemGroup[group] = indirectAnchor;
+    else
+      it->second &= indirectAnchor;
     for (size_t position : positions)
       groups[position] = group;
+  }
+
+  // Co-group consecutive same-block LoadedIndexDependentMemory anchors
+  // (e.g. K and V gathers in sparse attention) separated only by pure address
+  // or mask setup into a single SIMT scope Stage, avoiding half-offloaded
+  // gathers and redundant scope handoffs.
+  for (size_t i = 0; i < groups.size();) {
+    const int64_t gA = groups[i];
+    if (gA < 0 || !isIndirectMemGroup.lookup(gA)) {
+      ++i;
+      continue;
+    }
+    size_t endA = i;
+    while (endA + 1 < groups.size() && groups[endA + 1] == gA)
+      ++endA;
+    Block *blockA = structure.rootOperations[endA]
+                        ? structure.rootOperations[endA]->getBlock()
+                        : nullptr;
+    if (!blockA) {
+      i = endA + 1;
+      continue;
+    }
+
+    while (endA + 1 < groups.size()) {
+      size_t j = endA + 1;
+      while (j < groups.size() && groups[j] < 0) {
+        Operation *op = structure.rootOperations[j];
+        if (!op || op->getBlock() != blockA ||
+            !isPureIndirectAddressOrMaskOp(op))
+          break;
+        ++j;
+      }
+      if (j >= groups.size() || groups[j] < 0 || groups[j] == gA ||
+          !isIndirectMemGroup.lookup(groups[j]))
+        break;
+      const int64_t gB = groups[j];
+      Operation *opB = structure.rootOperations[j];
+      if (!opB || opB->getBlock() != blockA)
+        break;
+      size_t endB = j;
+      while (endB + 1 < groups.size() && groups[endB + 1] == gB)
+        ++endB;
+
+      // Ensure no pointer-typed result of the merged range escapes it.
+      llvm::DenseSet<Operation *> mergedSet;
+      for (size_t k = i; k <= endB; ++k)
+        if (Operation *op = structure.rootOperations[k])
+          mergedSet.insert(op);
+      bool escapesPointer = false;
+      for (size_t k = endA + 1; k <= endB && !escapesPointer; ++k) {
+        Operation *op = structure.rootOperations[k];
+        if (!op)
+          continue;
+        for (Value res : op->getResults()) {
+          if (!isPointerLikeType(res.getType()))
+            continue;
+          for (Operation *user : res.getUsers()) {
+            Operation *owner = user;
+            while (owner && owner->getBlock() != blockA)
+              owner = owner->getParentOp();
+            if (!owner || !mergedSet.contains(owner)) {
+              escapesPointer = true;
+              break;
+            }
+          }
+          if (escapesPointer)
+            break;
+        }
+      }
+      if (escapesPointer)
+        break;
+
+      for (size_t k = endA + 1; k <= endB; ++k)
+        groups[k] = gA;
+      endA = endB;
+    }
+    i = endA + 1;
   }
   return groups;
 }
