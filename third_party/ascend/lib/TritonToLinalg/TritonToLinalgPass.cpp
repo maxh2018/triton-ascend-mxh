@@ -66,11 +66,13 @@
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -95,6 +97,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 
@@ -2268,6 +2271,83 @@ void TritonToLinalgPass::runOnOperation() {
     signalPassFailure();
     return;
   }
+
+  // CSE / LICM across the enclosing function (including inside
+  // finalizeLoweredModule) can hoist/deduplicate a scope's
+  // tt.expand_dims(make_range) (later lowered to tensor.expand_shape) or
+  // arith.extsi(make_range) outside the scope. Capturing a 2D
+  // tensor.expand_shape or a hoisted 1D arith.extsi(make_range) alongside the
+  // base range across an outlined SIMT scope boundary crashes BiShengIR.
+  // Re-localize them at the SIMT scope entry after finalizeLoweredModule while
+  // keeping linalg.fill / linalg.generic intact.
+  moduleOp->walk([&](scope::ScopeOp scopeOp) {
+    auto mode = mlir::ascend::simt_selection::getVectorMode(scopeOp);
+    if (!mode || mode.getValue() != "simt" || scopeOp.getRegion().empty())
+      return;
+    Block &entry = scopeOp.getRegion().front();
+    OpBuilder builder(&entry, entry.begin());
+    llvm::SmallDenseMap<Value, Value, 4> localized;
+    llvm::SmallVector<Operation *, 4> maybeDead;
+    std::function<Value(Value)> localize = [&](Value v) -> Value {
+      if (auto it = localized.find(v); it != localized.end())
+        return it->second;
+      if (auto expandOp = v.getDefiningOp<tensor::ExpandShapeOp>()) {
+        if (!isInsideSimtScope(expandOp)) {
+          auto srcTy = dyn_cast<RankedTensorType>(expandOp.getSrc().getType());
+          auto dstTy =
+              dyn_cast<RankedTensorType>(expandOp.getResult().getType());
+          if (srcTy && dstTy && srcTy.getRank() == 1 && dstTy.getRank() == 2) {
+            int32_t axis = -1;
+            if (dstTy.getDimSize(0) == 1 &&
+                dstTy.getDimSize(1) == srcTy.getDimSize(0))
+              axis = 0;
+            else if (dstTy.getDimSize(1) == 1 &&
+                     dstTy.getDimSize(0) == srcTy.getDimSize(0))
+              axis = 1;
+            if (axis >= 0) {
+              Value localSrc = localize(expandOp.getSrc());
+              Value localExp = builder.create<triton::ExpandDimsOp>(
+                  expandOp.getLoc(), localSrc, axis);
+              localized[v] = localExp;
+              maybeDead.push_back(expandOp);
+              return localExp;
+            }
+          }
+        }
+      } else if (auto extOp = v.getDefiningOp<arith::ExtSIOp>()) {
+        if (!isInsideSimtScope(extOp)) {
+          auto inTy = dyn_cast<RankedTensorType>(extOp.getIn().getType());
+          Operation *inDef = extOp.getIn().getDefiningOp();
+          bool isRangeSrc =
+              inDef && (isa<triton::MakeRangeOp>(inDef) ||
+                        inDef->hasAttr("tt.from_make_range"));
+          if (inTy && inTy.getRank() == 1 && isRangeSrc) {
+            Value localExt = builder.create<arith::ExtSIOp>(
+                extOp.getLoc(), extOp.getType(), extOp.getIn());
+            localized[v] = localExt;
+            maybeDead.push_back(extOp);
+            return localExt;
+          }
+        }
+      }
+      localized[v] = v;
+      return v;
+    };
+    scopeOp->walk([&](Operation *inner) {
+      if (inner == scopeOp.getOperation())
+        return;
+      for (OpOperand &use : inner->getOpOperands()) {
+        Value v = use.get();
+        Value localV = localize(v);
+        if (localV != v)
+          use.set(localV);
+      }
+    });
+    for (Operation *op : llvm::reverse(maybeDead)) {
+      if (op->use_empty())
+        op->erase();
+    }
+  });
   // Without input source locations, there is nothing useful to recover.
   if (inputHasSourceLocation)
     repairUnknownLocations(moduleOp);
