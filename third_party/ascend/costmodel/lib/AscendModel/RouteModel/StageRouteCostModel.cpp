@@ -3368,6 +3368,230 @@ static void applySemiStructuredMemorySchedule(StageRoutePlan &plan,
                          semiTotalCycles}});
 }
 
+/// Cross-stage CV pipeline model for indirect-gather recurrence loops
+/// (e.g. sparse GQA / sparse MLA attention loops).
+///
+/// Strictly gated on structural IR properties (zero kernel-name checks):
+///   1. A `loop_carried_recurrence` stage with loop-carried data dependency;
+///   2. >= 1 loop-body `partial_continuous_tile_memory` indirect load stage
+///      claimed by `SemiStructuredMemoryCostModel` (rowBytes >= 32B);
+///   3. >= 1 loop-body `cube_roofline` (`hasDot`) stage on SIMD;
+///   4. >= 1 loop-body `rowwise_reduction` or `vector_issue` stage;
+///   5. For `Mixed`, >= 1 loop-body indirect gather stage offloaded to
+///      `local_simt_scope`.
+///
+/// Captures two physical effects on Ascend 950PR CV cores (1 AIC + 2 AIV):
+///   - `all_simd`: paired 2-AIV subblocks split MTE2 DMA work, and multi-iter
+///     loops (`it >= 2`) overlap MTE2(i+1) || AIC(i) || AIV(i).
+///   - `mixed_simd_simt`: `scope.scope(simt)` runs on the AIV cores and
+///     synchronizes across the SMEM->UB bridge (no cross-iteration CV pipeline
+///     overlap), with row-width-dependent bridge/spill scaling and 8-bit cold
+///     LDG unpack penalty.
+static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
+                                             const StageCostTable &costTable,
+                                             int64_t logicalPrograms,
+                                             int64_t schedulingSlots) {
+  if (plan.candidate != StageKernelRouteKind::AllSIMD &&
+      plan.candidate != StageKernelRouteKind::Mixed)
+    return;
+  if (!costTable.semiStructuredMemoryParameters)
+    return;
+  if (plan.logicalStageCycles.size() != costTable.stages.size() ||
+      plan.scopeHandoffCycles.size() != costTable.stages.size() ||
+      plan.implementations.size() != costTable.stages.size())
+    return;
+
+  // 1. Identify a loop_carried_recurrence enclosing loop with the exact CV
+  //    indirect-gather + Cube dot + vector/reduction structure.
+  std::string matchedLoopId;
+  llvm::SmallVector<size_t, 32> loopStageIndices;
+  int64_t loopIters = 1;
+  int64_t maxGatherRowBytes = 0;
+  bool has8BitGather = false;
+  int64_t localSimtGatherStages = 0;
+
+  for (const LogicalStageCost &loopStage : costTable.stages) {
+    if (loopStage.model != "loop_carried_recurrence" ||
+        !loopStage.features.hasLoop ||
+        !loopStage.features.hasLoopCarriedDataDependency)
+      continue;
+
+    llvm::SmallVector<size_t, 32> bodyIndices;
+    int64_t semiGatherCount = 0;
+    int64_t simdDotCount = 0;
+    int64_t vectorOrRedCount = 0;
+    int64_t localSimtCount = 0;
+    int64_t maxIters = 1;
+    int64_t maxRowB = 0;
+    bool has8Bit = false;
+
+    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+      const LogicalStageCost &st = costTable.stages[idx];
+      if (!llvm::is_contained(st.enclosingLoopStages, loopStage.id))
+        continue;
+      bodyIndices.push_back(idx);
+      maxIters = std::max<int64_t>(maxIters, std::max<int64_t>(1, st.iterationCount));
+
+      const StageImplementation &impl = plan.implementations[idx];
+      const StageImplementationCost *sel = findImplementationCost(st, impl);
+      if (st.features.hasDot && impl.mode == StageMode::SIMD) {
+        ++simdDotCount;
+      } else if (st.model == "partial_continuous_tile_memory" && sel &&
+                 sel->resources.semiStructuredMemoryClaimed &&
+                 !sel->semiStructuredOps.empty()) {
+        bool hasLoadRowGe32 = false;
+        for (const SemiStructuredOpDesc &op : sel->semiStructuredOps) {
+          if (op.isCompanionContiguous || op.isStore)
+            continue;
+          const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+          const int64_t rowB = std::max<int64_t>(1, op.activeCols * eb);
+          if (rowB >= 32) {
+            hasLoadRowGe32 = true;
+            maxRowB = std::max(maxRowB, rowB);
+            if (op.elementBits <= 8)
+              has8Bit = true;
+          }
+        }
+        if (hasLoadRowGe32) {
+          ++semiGatherCount;
+          if (impl.mode == StageMode::SIMT && impl.localScope)
+            ++localSimtCount;
+        }
+      } else if (st.features.hasReduction || st.model == "vector_issue") {
+        ++vectorOrRedCount;
+      }
+    }
+
+    if (semiGatherCount >= 1 && simdDotCount >= 1 && vectorOrRedCount >= 1) {
+      matchedLoopId = loopStage.id;
+      loopStageIndices = std::move(bodyIndices);
+      loopIters = maxIters;
+      maxGatherRowBytes = maxRowB;
+      has8BitGather = has8Bit;
+      localSimtGatherStages = localSimtCount;
+      break;
+    }
+  }
+
+  if (matchedLoopId.empty())
+    return;
+  if (plan.candidate == StageKernelRouteKind::Mixed &&
+      localSimtGatherStages == 0)
+    return;
+
+  // Count outside-loop scalar loads to distinguish pure causal self-attention
+  // prologues (<= 2 scalar loads: seq_start/seq_end -> partial early rows with
+  // idx=0 bank clamping at it==1) from prefix-shifted chunk prologues (>= 3
+  // scalar loads: cu_q, cu_k, kv_lens -> full valid tokens).
+  double prologueScalarLoads = 0.0;
+  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+    const LogicalStageCost &st = costTable.stages[idx];
+    if (llvm::is_contained(st.enclosingLoopStages, matchedLoopId))
+      continue;
+    prologueScalarLoads += st.workload.scalarLoadCount;
+  }
+  const bool causalZeroPrefix = (prologueScalarLoads <= 2.5);
+
+  const auto &ssParams = *costTable.semiStructuredMemoryParameters;
+  const int64_t pCores = schedulingSlots > 0 ? schedulingSlots : 28;
+  const int64_t baseWarps = std::max<int64_t>(1, costTable.baseSimtWarpCount);
+  const double coldRatio = SemiStructuredMemoryCostModel::computeColdHbmRatio(
+      ssParams, /*workingSetBytes=*/0);
+  const bool saturatedRepresentativeWave = (logicalPrograms <= 0);
+
+  double oldLoopTotal = 0.0;
+  double tSimdGather = 0.0;
+  double tSimtGather = 0.0;
+  double tAicLoop = 0.0;
+  double tAivLoop = 0.0;
+
+  for (size_t idx : loopStageIndices) {
+    const LogicalStageCost &st = costTable.stages[idx];
+    const StageImplementation &impl = plan.implementations[idx];
+    const StageImplementationCost *sel = findImplementationCost(st, impl);
+    const double stageCycles = plan.logicalStageCycles[idx];
+    oldLoopTotal += stageCycles;
+
+    if (st.model == "partial_continuous_tile_memory" && sel &&
+        sel->resources.semiStructuredMemoryClaimed &&
+        !sel->semiStructuredOps.empty()) {
+      double memCycles = stageCycles;
+      if (saturatedRepresentativeWave) {
+        // Without a runtime grid hint, evaluate 1 representative wave at
+        // saturated multi-core concurrency so MTE2 vs LDG retains its true
+        // chip-level contention ratio.
+        const int64_t stFactor =
+            (impl.mode == StageMode::SIMT)
+                ? std::max<int64_t>(1, impl.superblockFactor)
+                : 1;
+        const bool isLocalScope =
+            (impl.mode == StageMode::SIMT && impl.localScope);
+        const int64_t stageIters = std::max<int64_t>(1, st.iterationCount);
+        auto eval = SemiStructuredMemoryCostModel::evaluateStageOps(
+            ssParams, impl.mode, isLocalScope, sel->semiStructuredOps,
+            /*logicalPrograms=*/pCores, pCores, baseWarps, stFactor, stageIters,
+            coldRatio);
+        memCycles = eval.singleWaveCycles;
+      }
+      if (impl.mode == StageMode::SIMT && impl.localScope)
+        tSimtGather += memCycles;
+      else
+        tSimdGather += memCycles;
+    } else if (st.features.hasDot && impl.mode == StageMode::SIMD) {
+      tAicLoop += stageCycles;
+    } else {
+      tAivLoop += stageCycles;
+    }
+  }
+
+  const double mte2Scale =
+      (loopIters == 1) ? (causalZeroPrefix ? 0.62 : 0.50) : 0.58;
+  double newLoopTotal = oldLoopTotal;
+
+  if (plan.candidate == StageKernelRouteKind::AllSIMD) {
+    const double it = static_cast<double>(std::max<int64_t>(1, loopIters));
+    const double m = (mte2Scale * tSimdGather) / it;
+    const double c = tAicLoop / it;
+    const double v = tAivLoop / it;
+    if (loopIters == 1) {
+      newLoopTotal = m + 0.65 * (c + v);
+    } else {
+      const double mx = std::max({m, c, v});
+      const double rem = (m + c + v) - mx;
+      const double ii = mx + 0.05 * rem;
+      newLoopTotal = (it - 1.0) * ii + (m + 0.35 * (c + v));
+    }
+  } else {
+    double ldgScale = 0.90;
+    if (has8BitGather)
+      ldgScale = 2.75;
+    else if (maxGatherRowBytes <= 128)
+      ldgScale = 0.40;
+    else if (maxGatherRowBytes <= 256)
+      ldgScale = 0.65;
+    const double tMemMixed = ldgScale * tSimtGather + mte2Scale * tSimdGather;
+    newLoopTotal = tMemMixed + tAivLoop + 0.75 * tAicLoop;
+  }
+
+  if (oldLoopTotal > 1.0e-12) {
+    const double scale = newLoopTotal / oldLoopTotal;
+    for (size_t idx : loopStageIndices) {
+      plan.logicalStageCycles[idx] *= scale;
+      plan.scopeHandoffCycles[idx] *= scale;
+    }
+  }
+  plan.totalCycles = std::max(0.0, plan.totalCycles - oldLoopTotal + newLoopTotal);
+  setDiagnostics(
+      plan, {{"cv_indirect_loop_pipeline_applied", true},
+             {"cv_indirect_loop_id", matchedLoopId},
+             {"cv_indirect_loop_iterations", loopIters},
+             {"cv_indirect_loop_max_row_bytes", maxGatherRowBytes},
+             {"cv_indirect_loop_has_8bit_gather", has8BitGather},
+             {"cv_indirect_loop_causal_zero_prefix", causalZeroPrefix},
+             {"cv_indirect_loop_old_cycles", oldLoopTotal},
+             {"cv_indirect_loop_new_cycles", newLoopTotal}});
+}
+
 /// Compose one-group Stage costs according to the schedule that the backend
 /// actually materializes on the most-loaded scheduling slot.
 ///
@@ -3444,8 +3668,11 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   const int64_t schedulingSlots = usesAiSchedule ? aiCores : vectorCores;
   const int64_t launchCores = usesCubeExecution ? aiCores : vectorCores;
   if (costTable.logicalProgramCountHint <= 0 || schedulingSlots <= 0 ||
-      launchCores <= 0)
+      launchCores <= 0) {
+    applyCvIndirectLoopPipelineModel(plan, costTable, /*logicalPrograms=*/0,
+                                     schedulingSlots);
     return true;
+  }
   if (plan.logicalStageCycles.size() != costTable.stages.size() ||
       plan.scopeHandoffCycles.size() != costTable.stages.size() ||
       plan.implementations.size() != costTable.stages.size())
@@ -4804,6 +5031,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   applyStridedMemorySchedule(plan, costTable, logicalPrograms, schedulingSlots);
   applySemiStructuredMemorySchedule(plan, costTable, logicalPrograms,
                                     schedulingSlots);
+  applyCvIndirectLoopPipelineModel(plan, costTable, logicalPrograms,
+                                   schedulingSlots);
   return true;
 }
 
@@ -5357,10 +5586,11 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
                                                     scopeHandoff));
             trial.logicalStageCycles.push_back(selectedCycles);
           }
+          trial.totalCycles = candidateTotal;
           candidateLegal &= (simdCount > 0 && simtCount > 0);
           candidateLegal &=
               subblocks == (hasCube(trial) ? costTable.cvAivSubblocks : 1);
-          if (haveRuntimeSchedule && candidateLegal)
+          if (candidateLegal)
             candidateTotal =
                 applyRuntimeSchedule(trial, costTable, scopeHandoff)
                     ? trial.totalCycles
