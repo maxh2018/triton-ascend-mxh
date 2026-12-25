@@ -4578,10 +4578,19 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
 
       stage.scopeInputTensorBytes = staticTensorBytes(captured.getArrayRef());
       stage.scopeOutputTensorBytes = staticTensorBytes(returned.getArrayRef());
+      int64_t returnedMultiDimTensorCount = 0;
+      for (Value value : returned) {
+        if (auto shaped = llvm::dyn_cast<ShapedType>(value.getType())) {
+          if (shaped.getRank() >= 2)
+            ++returnedMultiDimTensorCount;
+        }
+      }
       // A local SIMT scope must materialize its output tile(s) across the
-      // SIMT->SIMD handoff bridge. Single tiles >= 64 KB (e.g. 64x512 bf16)
-      // overflow local scope bridge/UB capacity in BiShengIR.
-      if (stage.scopeOutputTensorBytes >= 65536) {
+      // SIMT->SIMD handoff bridge. Single tiles >= 64 KB (e.g. 64x512 bf16) or
+      // >= 4 concurrent 2D+ tensor outputs (e.g. 5-group split-dim KV gathers)
+      // exceed local scope bridge/hivm-bind-sub-block capacity in BiShengIR.
+      if (stage.scopeOutputTensorBytes >= 65536 ||
+          returnedMultiDimTensorCount >= 4) {
         stage.localSimtMaterializable = false;
         stage.localSimtFactors.clear();
         stage.simtAnchorIndices.clear();
