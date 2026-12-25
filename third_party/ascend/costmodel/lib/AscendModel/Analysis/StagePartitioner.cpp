@@ -1074,10 +1074,14 @@ static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
     return false;
   if (order.size() != 2 || order[0] != 1 || order[1] != 0)
     return false;
-  // Verified Cube RHS absorption covers 16-bit floating-point inputs only;
-  // FP32 and other dtypes stay on conservative fallback.
+  // Verified Cube RHS absorption covers 16-bit floating-point inputs directly,
+  // and 8-bit floating-point inputs that widen to f16/bf16 immediately before
+  // plain `tt.dot` RHS (the backend swaps/folds the transpose with the cast).
   const Type elemTy = input.getElementType();
-  if (!elemTy.isF16() && !elemTy.isBF16())
+  const bool isFp16OrBf16 = elemTy.isF16() || elemTy.isBF16();
+  const bool isFp8 =
+      isa<FloatType>(elemTy) && elemTy.getIntOrFloatBitWidth() == 8;
+  if (!isFp16OrBf16 && !isFp8)
     return false;
   Region *transRegion = transOp->getParentRegion();
   if (!transRegion)
@@ -1085,7 +1089,7 @@ static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
   Value result = transOp->getResult(0);
   if (result.use_empty())
     return false;
-  for (OpOperand &use : result.getUses()) {
+  auto isPlainDotRhsUse = [&](OpOperand &use) {
     Operation *consumer = use.getOwner();
     if (!consumer)
       return false;
@@ -1094,10 +1098,32 @@ static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
       return false;
     // Restrict absorption strictly to plain `tt.dot` RHS (operand #1),
     // excluding `tt.dot_scaled` without changing shared `isDotOperationName`.
-    if (consumer->getName().getStringRef() != "tt.dot")
+    return consumer->getName().getStringRef() == "tt.dot" &&
+           use.getOperandNumber() == 1;
+  };
+  for (OpOperand &use : result.getUses()) {
+    if (isFp16OrBf16) {
+      if (!isPlainDotRhsUse(use))
+        return false;
+      continue;
+    }
+    Operation *castOp = use.getOwner();
+    if (!castOp || castOp->getNumResults() != 1)
       return false;
-    if (use.getOperandNumber() != 1)
+    const llvm::StringRef castName = castOp->getName().getStringRef();
+    if (castName != "tt.fp_to_fp" && castName != "arith.extf")
       return false;
+    auto castResTy = dyn_cast<RankedTensorType>(castOp->getResult(0).getType());
+    if (!castResTy || (!castResTy.getElementType().isF16() &&
+                       !castResTy.getElementType().isBF16()))
+      return false;
+    Value castRes = castOp->getResult(0);
+    if (castRes.use_empty())
+      return false;
+    for (OpOperand &dotUse : castRes.getUses()) {
+      if (!isPlainDotRhsUse(dotUse))
+        return false;
+    }
   }
   return true;
 }
@@ -4552,6 +4578,15 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
 
       stage.scopeInputTensorBytes = staticTensorBytes(captured.getArrayRef());
       stage.scopeOutputTensorBytes = staticTensorBytes(returned.getArrayRef());
+      // A local SIMT scope must materialize its output tile(s) across the
+      // SIMT->SIMD handoff bridge. Single tiles >= 64 KB (e.g. 64x512 bf16)
+      // overflow local scope bridge/UB capacity in BiShengIR.
+      if (stage.scopeOutputTensorBytes >= 65536) {
+        stage.localSimtMaterializable = false;
+        stage.localSimtFactors.clear();
+        stage.simtAnchorIndices.clear();
+        continue;
+      }
     }
   }
 }
@@ -5665,6 +5700,18 @@ StageModeLegalityAnalysis::analyze(StagePartition &partition,
         // ascend.sort lowers through the SIMD-only native vsort template.
         if (operation->getName().getStringRef() == "ascend.sort")
           stage.simtLegal = false;
+        // BiShengIR regbase (all_simt_only) does not support direct fp8 -> bf16
+        // casts (`llvm.hivm.f8e4m3x2.to.f32x2` returns <2 x float>, not bf16).
+        if ((operation->getName().getStringRef() == "tt.fp_to_fp" ||
+             operation->getName().getStringRef() == "arith.extf") &&
+            operation->getNumOperands() >= 1 &&
+            operation->getNumResults() >= 1) {
+          Type srcElem = getElementTypeOrSelf(operation->getOperand(0).getType());
+          Type dstElem = getElementTypeOrSelf(operation->getResult(0).getType());
+          if (isa<FloatType>(srcElem) &&
+              srcElem.getIntOrFloatBitWidth() == 8 && dstElem.isBF16())
+            stage.simtLegal = false;
+        }
         if (operation->getName().getStringRef() == "tt.histogram")
           requiresFactorOneLocalSimt = true;
         if (operation->getName().getStringRef() != "tt.scan")
@@ -5673,6 +5720,12 @@ StageModeLegalityAnalysis::analyze(StagePartition &partition,
         if (classifyScanCombine(operation) == "other")
           stage.simdLegal = false;
       });
+    }
+    if (!stage.simtLegal) {
+      stage.legalSimtFactors.clear();
+      stage.localSimtMaterializable = false;
+      stage.localSimtFactors.clear();
+      continue;
     }
     stage.legalSimtFactors = {1};
     // A pure-SIMT SuperBlock factor is a whole-kernel schedule, not a
@@ -5844,10 +5897,25 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                                                orderAttr.asArrayRef()))
             return;
           for (OpOperand &use : op->getResult(0).getUses()) {
-            const LogicalStage *consumerStage = lookupStage(use.getOwner());
-            if (!consumerStage || (consumerStage != &stage &&
-                                   (!consumerStage->simdLegal ||
-                                    consumerStage->localSimtMaterializable))) {
+            Operation *user = use.getOwner();
+            auto checkConsumer = [&](Operation *consumer) {
+              const LogicalStage *consumerStage = lookupStage(consumer);
+              return !consumerStage ||
+                     (consumerStage != &stage &&
+                      (!consumerStage->simdLegal ||
+                       consumerStage->localSimtMaterializable));
+            };
+            const llvm::StringRef userName =
+                user ? user->getName().getStringRef() : llvm::StringRef();
+            if ((userName == "tt.fp_to_fp" || userName == "arith.extf") &&
+                user->getNumResults() == 1) {
+              for (OpOperand &dotUse : user->getResult(0).getUses()) {
+                if (checkConsumer(dotUse.getOwner())) {
+                  disallowedCubeTransposes.insert(op);
+                  return;
+                }
+              }
+            } else if (checkConsumer(user)) {
               disallowedCubeTransposes.insert(op);
               return;
             }

@@ -80,15 +80,27 @@ static std::optional<int64_t> integerConstant(Value value) {
 }
 
 // A signed minimum supplies a proven upper bound even when its other operand
-// is runtime-dependent.
+// is runtime-dependent. Peel sign-preserving integer casts (e.g. extsi of an
+// i32 launch-bound argument into an i64 loop bound) so concrete upper bounds
+// propagate through mixed-width min expressions.
 static std::optional<int64_t> signedUpperBound(Value value,
                                                unsigned depth = 0) {
   if (auto constant = integerConstant(value))
     return constant;
   Operation *definition = value.getDefiningOp();
-  if (!definition || depth >= 8 ||
-      definition->getName().getStringRef() != "arith.minsi" ||
-      definition->getNumOperands() != 2)
+  if (!definition || depth >= 8)
+    return std::nullopt;
+  const llvm::StringRef name = definition->getName().getStringRef();
+  if ((name == "arith.extsi" || name == "arith.index_cast") &&
+      definition->getNumOperands() == 1)
+    return signedUpperBound(definition->getOperand(0), depth + 1);
+  if (name == "arith.extui" && definition->getNumOperands() == 1) {
+    if (auto inner = signedUpperBound(definition->getOperand(0), depth + 1);
+        inner && *inner >= 0)
+      return inner;
+    return std::nullopt;
+  }
+  if (name != "arith.minsi" || definition->getNumOperands() != 2)
     return std::nullopt;
   auto left = signedUpperBound(definition->getOperand(0), depth + 1);
   auto right = signedUpperBound(definition->getOperand(1), depth + 1);
