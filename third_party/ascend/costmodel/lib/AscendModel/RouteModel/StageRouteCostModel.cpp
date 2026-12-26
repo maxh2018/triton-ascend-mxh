@@ -3596,7 +3596,15 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
         ldgScale = (matchedLoops.size() == 1 ? 0.28 : 0.65);
       ldgScale *= warpStarvationScale;
       const double tMemMixed = ldgScale * tSimtGather + mte2Scale * tSimdGather;
-      newLoopTotal = tMemMixed + tAivLoop + 0.62 * tAicLoop;
+      // For a proven single-iteration loop (it == 1), both all_simd and
+      // mixed_simd_simt execute the exact same post-gather SIMD AIC + AIV body
+      // on the same CV hardware, so use the same 0.65x intra-iteration overlap
+      // factor on (tAicLoop + tAivLoop) to avoid an asymmetric 0.35*tAivLoop
+      // penalty on mixed_simd_simt (e.g. fp32 K-transpose before dot).
+      if (provenSingleIter)
+        newLoopTotal = tMemMixed + 0.65 * (tAicLoop + tAivLoop);
+      else
+        newLoopTotal = tMemMixed + tAivLoop + 0.62 * tAicLoop;
     }
 
     if (oldLoopTotal > 1.0e-12) {
