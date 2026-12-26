@@ -1886,6 +1886,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                 raise BatchCompileError("MAPPING_OWNER_LOST", stage="ttadapter")
 
         _export_profile_metadata(mod, metadata)
+        if _get_then_remove_rc(mod, "ascend.cv_attn_disable_tcb_reuse") == 1:
+            metadata["disable_tightly_coupled_buffer_reuse"] = True
         linalg_text = _serialize_module(mod, opt)
         if "block_batching" in metadata:
             # Check the actual lowered GM helpers, not the presence of scan,

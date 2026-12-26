@@ -2553,6 +2553,92 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
     signalPassFailure();
   }
 
+  // Strictly scoped post-CSE localization for CV-attention indirect-gather
+  // SIMT scopes tagged by MaterializeSimtScopes: re-localize constant fills
+  // and tt.from_make_range tensors inside scope.scope so BiShengIR never
+  // captures them through SMEM, and strip stale implicit_load_permute markers
+  // on linalg.transpose consumers of scope outputs.
+  moduleOp.walk([&](Operation *scopeOp) {
+    if (scopeOp->getName().getStringRef() != "scope.scope" ||
+        !scopeOp->hasAttr("ascend.cv_attn_localize"))
+      return;
+    scopeOp->removeAttr("ascend.cv_attn_localize");
+    if (scopeOp->getNumRegions() != 1 || scopeOp->getRegion(0).empty())
+      return;
+    Block &body = scopeOp->getRegion(0).front();
+    OpBuilder b = OpBuilder::atBlockBegin(&body);
+    DenseMap<Value, Value> localized;
+
+    body.walk([&](Operation *innerOp) {
+      for (OpOperand &use : innerOp->getOpOperands()) {
+        Value v = use.get();
+        Operation *def = v.getDefiningOp();
+        if (!def || scopeOp->isProperAncestor(def))
+          continue;
+        if (auto it = localized.find(v); it != localized.end()) {
+          use.set(it->second);
+          continue;
+        }
+        // 1. linalg.fill of a scalar arith.constant -> local dense constant.
+        if (auto fillOp = dyn_cast<linalg::FillOp>(def)) {
+          auto resTy = dyn_cast<RankedTensorType>(v.getType());
+          if (resTy && resTy.hasStaticShape() && fillOp.getInputs().size() == 1) {
+            if (auto cstOp =
+                    fillOp.getInputs()[0].getDefiningOp<arith::ConstantOp>()) {
+              TypedAttr typedAttr = cstOp.getValue();
+              if (typedAttr && typedAttr.getType() == resTy.getElementType()) {
+                auto dense = DenseElementsAttr::get(resTy, typedAttr);
+                Value localCst =
+                    b.create<arith::ConstantOp>(innerOp->getLoc(), resTy, dense);
+                localized[v] = localCst;
+                use.set(localCst);
+                continue;
+              }
+            }
+          }
+        }
+        // 2. linalg.generic {tt.from_make_range} -> local tt.make_range.
+        if (auto genOp = dyn_cast<linalg::GenericOp>(def);
+            genOp && genOp->hasAttr("tt.from_make_range")) {
+          auto resTy = dyn_cast<RankedTensorType>(v.getType());
+          auto offAttr = genOp->getAttrOfType<IntegerAttr>("tt.make_range_offset");
+          auto szAttr = genOp->getAttrOfType<IntegerAttr>("tt.make_range_size");
+          if (resTy && resTy.getRank() == 1 && resTy.hasStaticShape() &&
+              resTy.getElementType().isInteger(32) && offAttr && szAttr) {
+            int32_t start = static_cast<int32_t>(offAttr.getInt());
+            int32_t end = start + static_cast<int32_t>(szAttr.getInt());
+            Value localRange =
+                b.create<triton::MakeRangeOp>(innerOp->getLoc(), resTy, start, end);
+            localized[v] = localRange;
+            use.set(localRange);
+            continue;
+          }
+        }
+      }
+    });
+
+    bool hasSharedTransposeAndMatmulResult = false;
+    for (Value res : scopeOp->getResults()) {
+      bool feedsTranspose = false;
+      bool feedsMatmul = false;
+      for (Operation *user : res.getUsers()) {
+        if (isa<linalg::TransposeOp>(user)) {
+          user->removeAttr("implicit_load_permute");
+          feedsTranspose = true;
+        } else if (isa<linalg::MatmulOp>(user)) {
+          feedsMatmul = true;
+        }
+      }
+      if (feedsTranspose && feedsMatmul)
+        hasSharedTransposeAndMatmulResult = true;
+    }
+    if (hasSharedTransposeAndMatmulResult) {
+      moduleOp->setAttr(
+          "ascend.cv_attn_disable_tcb_reuse",
+          IntegerAttr::get(IntegerType::get(&getContext(), 32), 1));
+    }
+  });
+
   optimizeDiscreteDeinterleavedLoads(moduleOp);
   specializeFullRowCopies(moduleOp);
 

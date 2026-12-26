@@ -3490,11 +3490,11 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
   const double coldRatio = SemiStructuredMemoryCostModel::computeColdHbmRatio(
       ssParams, /*workingSetBytes=*/0);
   const bool saturatedRepresentativeWave = (logicalPrograms <= 0);
-  // Inside a CV local_simt_scope, low warp counts (e.g. num_warps=4 -> 128
-  // threads vs num_warps>=8 -> >=256 threads) suffer ~1.35x-1.41x measured
-  // LDG/bridge latency-hiding loss on Ascend 950PR.
+  // Inside a CV local_simt_scope, after TA-only i32 + shared-offset +
+  // zero-spill canonicalization, low warp counts (num_warps=4 vs >=8) incur a
+  // modest ~1.14x LDG latency-hiding penalty (down from 1.38x with stack spill).
   const double warpStarvationScale =
-      1.0 + 0.38 * std::clamp((8.0 - static_cast<double>(baseWarps)) / 4.0,
+      1.0 + 0.14 * std::clamp((8.0 - static_cast<double>(baseWarps)) / 4.0,
                               0.0, 1.0);
 
   double totalOldLoopCycles = 0.0;
@@ -3591,12 +3591,12 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       if (ml.has8BitGather)
         ldgScale = 2.75;
       else if (ml.maxGatherRowBytes <= 128)
-        ldgScale = 0.40;
+        ldgScale = 0.26;
       else if (ml.maxGatherRowBytes <= 256)
-        ldgScale = 0.65;
+        ldgScale = (matchedLoops.size() == 1 ? 0.28 : 0.65);
       ldgScale *= warpStarvationScale;
       const double tMemMixed = ldgScale * tSimtGather + mte2Scale * tSimdGather;
-      newLoopTotal = tMemMixed + tAivLoop + 0.75 * tAicLoop;
+      newLoopTotal = tMemMixed + tAivLoop + 0.62 * tAicLoop;
     }
 
     if (oldLoopTotal > 1.0e-12) {

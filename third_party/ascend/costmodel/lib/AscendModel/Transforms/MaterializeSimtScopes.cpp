@@ -128,10 +128,24 @@ static bool isSplatConstantOne(Value value) {
   return false;
 }
 
-/// If `off` is a 2D tensor derived from `make_range(start, end)` expanded
-/// along one axis (with optional broadcast/extsi/unit-multiply), return the
-/// axis along which the range varies (0 or 1); otherwise return -1.
-static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
+static std::optional<int64_t> getSplatIntConstantValue(Value value) {
+  Operation *def = value.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "arith.constant")
+    return std::nullopt;
+  if (auto dense = def->getAttrOfType<DenseElementsAttr>("value");
+      dense && dense.isSplat() && isa<IntegerType>(dense.getElementType()))
+    return dense.getSplatValue<APInt>().getSExtValue();
+  if (auto intAttr = def->getAttrOfType<IntegerAttr>("value"))
+    return intAttr.getInt();
+  return std::nullopt;
+}
+
+/// If `off` is a 2D tensor derived from `make_range(start, end) + constShift`
+/// expanded along one axis (with optional broadcast/extsi/unit-multiply),
+/// return the axis along which the range varies (0 or 1); otherwise return -1.
+static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end,
+                                     int64_t *constShiftOut = nullptr) {
+  int64_t constShift = 0;
   Value cur = off;
   for (unsigned step = 0; step < 12; ++step) {
     Operation *def = cur.getDefiningOp();
@@ -143,6 +157,19 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
         def->getNumOperands() == 1) {
       cur = def->getOperand(0);
       continue;
+    }
+    if (name == "arith.addi" && def->getNumOperands() == 2) {
+      if (auto c = getSplatIntConstantValue(def->getOperand(1))) {
+        constShift += *c;
+        cur = def->getOperand(0);
+        continue;
+      }
+      if (auto c = getSplatIntConstantValue(def->getOperand(0))) {
+        constShift += *c;
+        cur = def->getOperand(1);
+        continue;
+      }
+      return -1;
     }
     if (name == "arith.muli" && def->getNumOperands() == 2) {
       if (isSplatConstantOne(def->getOperand(1))) {
@@ -166,6 +193,19 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
           inner = innerDef->getOperand(0);
           continue;
         }
+        if (innerName == "arith.addi" && innerDef->getNumOperands() == 2) {
+          if (auto c = getSplatIntConstantValue(innerDef->getOperand(1))) {
+            constShift += *c;
+            inner = innerDef->getOperand(0);
+            continue;
+          }
+          if (auto c = getSplatIntConstantValue(innerDef->getOperand(0))) {
+            constShift += *c;
+            inner = innerDef->getOperand(1);
+            continue;
+          }
+          return -1;
+        }
         if (innerName == "tt.make_range" && outTy && outTy.getRank() == 2) {
           auto sAttr = innerDef->getAttrOfType<IntegerAttr>("start");
           auto eAttr = innerDef->getAttrOfType<IntegerAttr>("end");
@@ -173,6 +213,8 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
             return -1;
           start = sAttr.getInt();
           end = eAttr.getInt();
+          if (constShiftOut)
+            *constShiftOut = constShift;
           if (outTy.getDimSize(1) == 1 && outTy.getDimSize(0) == (end - start))
             return 0;
           if (outTy.getDimSize(0) == 1 && outTy.getDimSize(1) == (end - start))
@@ -195,6 +237,19 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
           inner = innerDef->getOperand(0);
           continue;
         }
+        if (innerName == "arith.addi" && innerDef->getNumOperands() == 2) {
+          if (auto c = getSplatIntConstantValue(innerDef->getOperand(1))) {
+            constShift += *c;
+            inner = innerDef->getOperand(0);
+            continue;
+          }
+          if (auto c = getSplatIntConstantValue(innerDef->getOperand(0))) {
+            constShift += *c;
+            inner = innerDef->getOperand(1);
+            continue;
+          }
+          return -1;
+        }
         if (innerName == "tt.make_range") {
           auto sAttr = innerDef->getAttrOfType<IntegerAttr>("start");
           auto eAttr = innerDef->getAttrOfType<IntegerAttr>("end");
@@ -202,6 +257,8 @@ static int detectUnitMakeRangeAxis2D(Value off, int64_t &start, int64_t &end) {
             return -1;
           start = sAttr.getInt();
           end = eAttr.getInt();
+          if (constShiftOut)
+            *constShiftOut = constShift;
           if (expandedAxis == 1)
             return 0;
           if (expandedAxis == 0)
@@ -231,6 +288,12 @@ static Value ensureIntType(OpBuilder &b, Location loc, Value val,
         return def->getOperand(0);
       return createGenericOp(b, loc, "arith.extsi", dstTy, val)->getResult(0);
     }
+    if (Operation *def = val.getDefiningOp();
+        def &&
+        (def->getName().getStringRef() == "arith.extsi" ||
+         def->getName().getStringRef() == "arith.extui") &&
+        def->getNumOperands() == 1 && def->getOperand(0).getType() == dstTy)
+      return def->getOperand(0);
     return createGenericOp(b, loc, "arith.trunci", dstTy, val)->getResult(0);
   }
   if (auto elemInt = dyn_cast<IntegerType>(curTy)) {
@@ -251,6 +314,13 @@ static Value ensureIntType(OpBuilder &b, Location loc, Value val,
       return createGenericOp(b, loc, "arith.extsi", targetIntTy, val)
           ->getResult(0);
     }
+    if (Operation *def = val.getDefiningOp();
+        def &&
+        (def->getName().getStringRef() == "arith.extsi" ||
+         def->getName().getStringRef() == "arith.extui") &&
+        def->getNumOperands() == 1 &&
+        def->getOperand(0).getType() == targetIntTy)
+      return def->getOperand(0);
     return createGenericOp(b, loc, "arith.trunci", targetIntTy, val)
         ->getResult(0);
   }
@@ -275,17 +345,257 @@ static bool isDefinedInsideBlock(Value v, Block *block) {
   return def && def->getBlock() == block;
 }
 
+/// Extract a 1D i1 predicate when `mask2D` is purely a broadcast of a 1D
+/// predicate along the non-row axis (row-only mask).
+/// When `expectAxis0Expand` is false ([N, D] load): expects expand_dims axis=1.
+/// When `expectAxis0Expand` is true ([D, N] transposed load or [M, N] scores):
+/// expects expand_dims axis=0.
+static Value extractRowBroadcastPredicate1D(Value mask2D,
+                                            bool expectAxis0Expand) {
+  if (!mask2D)
+    return Value();
+  auto maskTy = dyn_cast<RankedTensorType>(mask2D.getType());
+  if (!maskTy || maskTy.getRank() != 2 || !maskTy.getElementType().isInteger(1))
+    return Value();
+  Value cur = mask2D;
+  if (Operation *def = cur.getDefiningOp();
+      def && def->getName().getStringRef() == "tt.broadcast" &&
+      def->getNumOperands() == 1)
+    cur = def->getOperand(0);
+  Operation *def = cur.getDefiningOp();
+  if (!def || def->getNumOperands() != 1)
+    return Value();
+  llvm::StringRef name = def->getName().getStringRef();
+  auto curTy = dyn_cast<RankedTensorType>(cur.getType());
+  if (!curTy || curTy.getRank() != 2)
+    return Value();
+  Value inner = def->getOperand(0);
+  auto innerTy = dyn_cast<RankedTensorType>(inner.getType());
+  if (!innerTy || innerTy.getRank() != 1 ||
+      !innerTy.getElementType().isInteger(1))
+    return Value();
+  if (name == "tt.expand_dims") {
+    auto axisAttr = def->getAttrOfType<IntegerAttr>("axis");
+    if (!axisAttr)
+      return Value();
+    int64_t expectedAxis = expectAxis0Expand ? 0 : 1;
+    if (axisAttr.getInt() == expectedAxis)
+      return inner;
+    return Value();
+  }
+  if (name == "tt.reshape") {
+    if (expectAxis0Expand && curTy.getDimSize(0) == 1 &&
+        curTy.getDimSize(1) == innerTy.getDimSize(0))
+      return inner;
+    if (!expectAxis0Expand && curTy.getDimSize(1) == 1 &&
+        curTy.getDimSize(0) == innerTy.getDimSize(0))
+      return inner;
+  }
+  return Value();
+}
+
+static bool isNegLargeSplatFloat(Value v) {
+  if (!v)
+    return false;
+  Operation *def = v.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "arith.constant")
+    return false;
+  auto checkAPFloat = [](const llvm::APFloat &fp) -> bool {
+    if (fp.isInfinity() && fp.isNegative())
+      return true;
+    return fp.convertToDouble() <= -1.0e20;
+  };
+  if (auto dense = def->getAttrOfType<DenseElementsAttr>("value");
+      dense && dense.isSplat() && isa<FloatType>(dense.getElementType()))
+    return checkAPFloat(dense.getSplatValue<llvm::APFloat>());
+  if (auto flt = def->getAttrOfType<FloatAttr>("value"))
+    return checkAPFloat(flt.getValue());
+  return false;
+}
+
+static bool isSplatIntConstant(Value val, int64_t expected) {
+  Operation *def = val.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "arith.constant")
+    return false;
+  if (auto dense = def->getAttrOfType<DenseElementsAttr>("value");
+      dense && dense.isSplat() && isa<IntegerType>(dense.getElementType()))
+    return dense.getSplatValue<APInt>().getSExtValue() == expected;
+  if (auto iAttr = def->getAttrOfType<IntegerAttr>("value"))
+    return iAttr.getInt() == expected;
+  return false;
+}
+
+/// If `pred1D` is `tok >= 0` (`sge 0` or `sgt -1`), return the 1D integer
+/// token tensor `tok`; otherwise return null.
+static Value extractNonNegativeToken1D(Value pred1D) {
+  Operation *def = pred1D.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "arith.cmpi" ||
+      def->getNumOperands() != 2)
+    return Value();
+  auto predAttr = def->getAttrOfType<IntegerAttr>("predicate");
+  if (!predAttr)
+    return Value();
+  // arith::CmpIPredicate: sge = 5, sgt = 4.
+  const int64_t pred = predAttr.getInt();
+  Value lhs = def->getOperand(0);
+  Value rhs = def->getOperand(1);
+  auto lhsTy = dyn_cast<RankedTensorType>(lhs.getType());
+  if (!lhsTy || lhsTy.getRank() != 1 || !isa<IntegerType>(lhsTy.getElementType()))
+    return Value();
+  if ((pred == 5 && isSplatIntConstant(rhs, 0)) ||
+      (pred == 4 && isSplatIntConstant(rhs, -1)))
+    return lhs;
+  return Value();
+}
+
+static bool usesCachedValue(Value val, const DenseMap<Value, Value> &cache,
+                            unsigned depth = 0) {
+  if (cache.count(val))
+    return true;
+  if (depth >= 4)
+    return false;
+  Operation *def = val.getDefiningOp();
+  if (!def)
+    return false;
+  llvm::StringRef n = def->getName().getStringRef();
+  if (n != "arith.addi" && n != "arith.subi" && n != "arith.muli" &&
+      n != "arith.extsi" && n != "arith.extui" && n != "arith.trunci")
+    return false;
+  for (Value op : def->getOperands())
+    if (usesCachedValue(op, cache, depth + 1))
+      return true;
+  return false;
+}
+
+/// Return true if `val` (or a pure integer/expand/mul/add expression feeding
+/// it) is already clamped to 0 when `!pred1D` via `arith.select(pred1D, _, 0)`.
+static bool isAlreadyZeroClampedByPred(Value val, Value pred1D,
+                                       unsigned depth = 0) {
+  if (!val || depth >= 8)
+    return false;
+  Operation *def = val.getDefiningOp();
+  if (!def)
+    return false;
+  llvm::StringRef n = def->getName().getStringRef();
+  if (n == "arith.select" && def->getNumOperands() == 3) {
+    if (def->getOperand(0) == pred1D && isSplatIntConstant(def->getOperand(2), 0))
+      return true;
+  }
+  if ((n == "tt.expand_dims" || n == "tt.broadcast" || n == "arith.extsi" ||
+       n == "arith.extui" || n == "arith.trunci") &&
+      def->getNumOperands() == 1)
+    return isAlreadyZeroClampedByPred(def->getOperand(0), pred1D, depth + 1);
+  if ((n == "arith.muli" || n == "arith.addi") && def->getNumOperands() == 2)
+    return isAlreadyZeroClampedByPred(def->getOperand(0), pred1D, depth + 1) ||
+           isAlreadyZeroClampedByPred(def->getOperand(1), pred1D, depth + 1);
+  return false;
+}
+
+struct CvAttentionScopeInfo {
+  bool matched = false;
+  Value loopIV;
+  DenseSet<Value> scoreMaskedPreds;
+};
+
+/// Detect whether `scopeOp` is a 2D indirect-gather SIMT scope inside a
+/// CV-attention scf.for loop (2+ tt.dot + softmax exp/exp2 + tt.reduce +
+/// valid-masked QK score select to -inf/-large). Strictly scoped so non-GQA /
+/// non-attention operators are completely untouched.
+static CvAttentionScopeInfo detectCvAttentionScope(Operation *scopeOp) {
+  CvAttentionScopeInfo info;
+  if (!scopeOp || scopeOp->getNumRegions() != 1 || scopeOp->getRegion(0).empty())
+    return info;
+  Operation *parentLoop = scopeOp->getParentOp();
+  if (!parentLoop || parentLoop->getName().getStringRef() != "scf.for" ||
+      parentLoop->getNumRegions() < 1 || parentLoop->getRegion(0).empty())
+    return info;
+  Block &loopBody = parentLoop->getRegion(0).front();
+  if (loopBody.getNumArguments() < 1)
+    return info;
+
+  // Scope body must contain only 2D tt.load memory ops (no stores/atomics).
+  Block &scopeBody = scopeOp->getRegion(0).front();
+  int64_t loadCount = 0;
+  for (Operation &op : scopeBody) {
+    llvm::StringRef n = op.getName().getStringRef();
+    if (n == "tt.store" || n == "tt.atomic_rmw" || n == "tt.atomic_cas")
+      return info;
+    if (n == "tt.load") {
+      if (op.getNumResults() != 1)
+        return info;
+      auto resTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+      if (!resTy || resTy.getRank() != 2 || !resTy.hasStaticShape())
+        return info;
+      ++loadCount;
+    }
+  }
+  if (loadCount == 0)
+    return info;
+
+  int64_t dotCount = 0;
+  bool hasSoftmaxExp = false;
+  bool hasReduce = false;
+  auto collectScorePred = [&](Value cond) {
+    if (Value p = extractRowBroadcastPredicate1D(cond, /*expectAxis0Expand=*/true)) {
+      info.scoreMaskedPreds.insert(p);
+      return;
+    }
+    if (Operation *cDef = cond.getDefiningOp();
+        cDef && cDef->getName().getStringRef() == "arith.andi" &&
+        cDef->getNumOperands() == 2) {
+      if (Value p0 = extractRowBroadcastPredicate1D(cDef->getOperand(0), true))
+        info.scoreMaskedPreds.insert(p0);
+      if (Value p1 = extractRowBroadcastPredicate1D(cDef->getOperand(1), true))
+        info.scoreMaskedPreds.insert(p1);
+    }
+  };
+
+  for (Operation &op : loopBody) {
+    if (&op == scopeOp)
+      continue;
+    llvm::StringRef n = op.getName().getStringRef();
+    if (n == "tt.dot")
+      ++dotCount;
+    else if (n == "math.exp2" || n == "math.exp")
+      hasSoftmaxExp = true;
+    else if (n == "tt.reduce")
+      hasReduce = true;
+    else if (n == "arith.select" && op.getNumOperands() == 3) {
+      auto resTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+      if (resTy && resTy.getRank() == 2 && isa<FloatType>(resTy.getElementType())) {
+        if (isNegLargeSplatFloat(op.getOperand(2)))
+          collectScorePred(op.getOperand(0));
+      }
+    }
+  }
+
+  if (dotCount >= 2 && hasSoftmaxExp && hasReduce &&
+      !info.scoreMaskedPreds.empty()) {
+    info.matched = true;
+    info.loopIV = loopBody.getArgument(0);
+  }
+  return info;
+}
+
 /// Rebuild a pure offset/mask tensor expression inside `scopeBody`, optionally
-/// swapping axes 0 and 1 for 2D transposed-gather canonicalization.
+/// swapping axes 0 and 1 for 2D transposed-gather canonicalization and
+/// optionally narrowing i64 integer arithmetic to i32 (for CV-attention LDG.b128).
 static Value rebuildPureTensorExprInScope(
     OpBuilder &b, Location loc, Value origVal, Block *scopeBody,
-    bool swapAxes2D, DenseMap<Value, Value> &cache) {
+    bool swapAxes2D, DenseMap<Value, Value> &cache,
+    bool narrowI64ToI32 = false, Value antiHoistIV = Value()) {
   if (auto it = cache.find(origVal); it != cache.end())
     return it->second;
 
   auto origTensorTy = dyn_cast<RankedTensorType>(origVal.getType());
   if (!origTensorTy || !origTensorTy.hasStaticShape())
     return origVal;
+
+  auto mapElemType = [&](Type elemTy) -> Type {
+    if (narrowI64ToI32 && elemTy.isInteger(64))
+      return b.getI32Type();
+    return elemTy;
+  };
 
   auto mapShape = [&](ArrayRef<int64_t> shape) -> SmallVector<int64_t, 4> {
     SmallVector<int64_t, 4> res(shape.begin(), shape.end());
@@ -295,19 +605,43 @@ static Value rebuildPureTensorExprInScope(
   };
 
   Operation *def = origVal.getDefiningOp();
-  if (!def)
+  if (!def) {
+    if (narrowI64ToI32 && origTensorTy.getElementType().isInteger(64)) {
+      Value res = ensureIntType(b, loc, origVal, b.getI32Type());
+      cache[origVal] = res;
+      return res;
+    }
     return origVal;
+  }
 
   llvm::StringRef name = def->getName().getStringRef();
+
+  // When narrowing i64->i32, peel extsi/extui from i32 directly.
+  if (narrowI64ToI32 && (name == "arith.extsi" || name == "arith.extui") &&
+      def->getNumOperands() == 1 && origTensorTy.getElementType().isInteger(64)) {
+    auto srcTy = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
+    if (srcTy && srcTy.getElementType().isInteger(32)) {
+      Value res = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
+                                               scopeBody, swapAxes2D, cache,
+                                               narrowI64ToI32, antiHoistIV);
+      cache[origVal] = res;
+      return res;
+    }
+  }
 
   // Splat constant -> fresh constant inside scope.
   if (name == "arith.constant") {
     if (auto dense = def->getAttrOfType<DenseElementsAttr>("value");
         dense && dense.isSplat()) {
       auto newShape = mapShape(origTensorTy.getShape());
-      auto newTy =
-          RankedTensorType::get(newShape, origTensorTy.getElementType());
-      auto newDense = DenseElementsAttr::get(newTy, dense.getSplatValue<Attribute>());
+      Type newElemTy = mapElemType(origTensorTy.getElementType());
+      auto newTy = RankedTensorType::get(newShape, newElemTy);
+      Attribute splatVal = dense.getSplatValue<Attribute>();
+      if (narrowI64ToI32 && origTensorTy.getElementType().isInteger(64)) {
+        int32_t v32 = static_cast<int32_t>(dense.getSplatValue<APInt>().getSExtValue());
+        splatVal = b.getI32IntegerAttr(v32);
+      }
+      auto newDense = DenseElementsAttr::get(newTy, splatVal);
       Value res = createGenericOp(
                       b, loc, "arith.constant", newTy, {},
                       {b.getNamedAttr("value", newDense)})
@@ -322,6 +656,21 @@ static Value rebuildPureTensorExprInScope(
     Value res = createGenericOp(b, loc, "tt.make_range", origTensorTy, {},
                                 def->getAttrs())
                     ->getResult(0);
+    if (antiHoistIV) {
+      Value iv32 = antiHoistIV;
+      if (iv32.getType().isIndex())
+        iv32 = createGenericOp(b, loc, "arith.index_cast", b.getI32Type(), iv32)
+                   ->getResult(0);
+      else
+        iv32 = ensureIntType(b, loc, iv32, b.getI32Type());
+      Value ivSplat =
+          createGenericOp(b, loc, "tt.splat", origTensorTy, iv32)->getResult(0);
+      Value rAdd =
+          createGenericOp(b, loc, "arith.addi", origTensorTy, {res, ivSplat})
+              ->getResult(0);
+      res = createGenericOp(b, loc, "arith.subi", origTensorTy, {rAdd, ivSplat})
+                ->getResult(0);
+    }
     cache[origVal] = res;
     return res;
   }
@@ -333,18 +682,28 @@ static Value rebuildPureTensorExprInScope(
     if (axisAttr) {
       int64_t axis = axisAttr.getInt();
       Value inner = def->getOperand(0);
-      if (Operation *innerDef = inner.getDefiningOp();
-          innerDef &&
-          (innerDef->getName().getStringRef() == "tt.make_range" ||
-           isDefinedInsideBlock(inner, scopeBody))) {
+      if (cache.count(inner) || usesCachedValue(inner, cache)) {
         inner = rebuildPureTensorExprInScope(b, loc, inner, scopeBody,
-                                             /*swapAxes2D=*/false, cache);
+                                             /*swapAxes2D=*/false, cache,
+                                             narrowI64ToI32, antiHoistIV);
+      } else if (Operation *innerDef = inner.getDefiningOp();
+                 innerDef &&
+                 (innerDef->getName().getStringRef() == "tt.make_range" ||
+                  isDefinedInsideBlock(inner, scopeBody) ||
+                  (narrowI64ToI32 &&
+                   isa<RankedTensorType>(inner.getType()) &&
+                   cast<RankedTensorType>(inner.getType())
+                       .getElementType()
+                       .isInteger(64)))) {
+        inner = rebuildPureTensorExprInScope(b, loc, inner, scopeBody,
+                                             /*swapAxes2D=*/false, cache,
+                                             narrowI64ToI32, antiHoistIV);
       }
       int64_t newAxis =
           (swapAxes2D && origTensorTy.getRank() == 2) ? (1 - axis) : axis;
       auto newShape = mapShape(origTensorTy.getShape());
-      auto newTy =
-          RankedTensorType::get(newShape, origTensorTy.getElementType());
+      Type innerElemTy = cast<RankedTensorType>(inner.getType()).getElementType();
+      auto newTy = RankedTensorType::get(newShape, innerElemTy);
       Value res = createGenericOp(
                       b, loc, "tt.expand_dims", newTy, inner,
                       {b.getNamedAttr("axis", b.getI32IntegerAttr(newAxis))})
@@ -356,9 +715,11 @@ static Value rebuildPureTensorExprInScope(
 
   if (name == "tt.broadcast" && def->getNumOperands() == 1) {
     Value src = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
-                                             scopeBody, swapAxes2D, cache);
+                                             scopeBody, swapAxes2D, cache,
+                                             narrowI64ToI32, antiHoistIV);
     auto newShape = mapShape(origTensorTy.getShape());
-    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
+    Type srcElemTy = cast<RankedTensorType>(src.getType()).getElementType();
+    auto newTy = RankedTensorType::get(newShape, srcElemTy);
     if (src.getType() == newTy) {
       cache[origVal] = src;
       return src;
@@ -371,8 +732,11 @@ static Value rebuildPureTensorExprInScope(
 
   if (name == "tt.splat" && def->getNumOperands() == 1) {
     auto newShape = mapShape(origTensorTy.getShape());
-    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
-    Value res = createGenericOp(b, loc, "tt.splat", newTy, def->getOperand(0))
+    Value scalarOp = def->getOperand(0);
+    if (narrowI64ToI32 && scalarOp.getType().isInteger(64))
+      scalarOp = ensureIntType(b, loc, scalarOp, b.getI32Type());
+    auto newTy = RankedTensorType::get(newShape, scalarOp.getType());
+    Value res = createGenericOp(b, loc, "tt.splat", newTy, scalarOp)
                     ->getResult(0);
     cache[origVal] = res;
     return res;
@@ -380,10 +744,6 @@ static Value rebuildPureTensorExprInScope(
 
   if ((name == "tt.reshape" || name == "tt.trans") &&
       def->getNumOperands() == 1) {
-    // Eliminate [1, N] <-> [N, 1] reshapes/transposes (e.g. from ImplicitPermute)
-    // by rebuilding the producer directly in the target singleton orientation.
-    // BiShengIR HIVMToTritonGPU crashes on tt.reshape inside outlined SIMT scopes
-    // when the enclosing tile is non-square (e.g. 128x64 or 64x256).
     auto srcTy = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
     if (srcTy && srcTy.hasStaticShape() && srcTy.getRank() == 2 &&
         origTensorTy.getRank() == 2 &&
@@ -391,15 +751,17 @@ static Value rebuildPureTensorExprInScope(
         srcTy.getDimSize(1) == origTensorTy.getDimSize(0) &&
         (srcTy.getDimSize(0) == 1 || srcTy.getDimSize(1) == 1)) {
       Value res = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
-                                               scopeBody, !swapAxes2D, cache);
+                                               scopeBody, !swapAxes2D, cache,
+                                               narrowI64ToI32, antiHoistIV);
       cache[origVal] = res;
       return res;
     }
     Value src = rebuildPureTensorExprInScope(b, loc, def->getOperand(0),
                                              scopeBody, /*swapAxes2D=*/false,
-                                             cache);
+                                             cache, narrowI64ToI32, antiHoistIV);
     auto newShape = mapShape(origTensorTy.getShape());
-    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
+    Type srcElemTy = cast<RankedTensorType>(src.getType()).getElementType();
+    auto newTy = RankedTensorType::get(newShape, srcElemTy);
     Value res =
         createGenericOp(b, loc, name, newTy, src, def->getAttrs())->getResult(0);
     cache[origVal] = res;
@@ -412,11 +774,26 @@ static Value rebuildPureTensorExprInScope(
       name == "arith.trunci" || name == "arith.maxsi" ||
       name == "arith.minsi" || name == "arith.andi" || name == "arith.ori") {
     SmallVector<Value, 2> newOperands;
-    for (Value operand : def->getOperands())
-      newOperands.push_back(rebuildPureTensorExprInScope(
-          b, loc, operand, scopeBody, swapAxes2D, cache));
+    for (Value operand : def->getOperands()) {
+      Value rebuiltOp = rebuildPureTensorExprInScope(
+          b, loc, operand, scopeBody, swapAxes2D, cache, narrowI64ToI32,
+          antiHoistIV);
+      if (narrowI64ToI32 &&
+          isa<RankedTensorType>(rebuiltOp.getType()) &&
+          cast<RankedTensorType>(rebuiltOp.getType()).getElementType().isInteger(64))
+        rebuiltOp = ensureIntType(b, loc, rebuiltOp, b.getI32Type());
+      newOperands.push_back(rebuiltOp);
+    }
     auto newShape = mapShape(origTensorTy.getShape());
-    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
+    Type newElemTy = mapElemType(origTensorTy.getElementType());
+    auto newTy = RankedTensorType::get(newShape, newElemTy);
+    // Avoid no-op ext/trunc after narrowing.
+    if ((name == "arith.extsi" || name == "arith.extui" ||
+         name == "arith.trunci") &&
+        newOperands.size() == 1 && newOperands[0].getType() == newTy) {
+      cache[origVal] = newOperands[0];
+      return newOperands[0];
+    }
     Value res =
         createGenericOp(b, loc, name, newTy, newOperands, def->getAttrs())
             ->getResult(0);
@@ -424,18 +801,23 @@ static Value rebuildPureTensorExprInScope(
     return res;
   }
 
-  // Fallback for arbitrary 2D tensor when transposing.
+  // Fallback for arbitrary 2D tensor when transposing or narrowing.
+  Value fallback = origVal;
+  if (narrowI64ToI32 && origTensorTy.getElementType().isInteger(64))
+    fallback = ensureIntType(b, loc, fallback, b.getI32Type());
   if (swapAxes2D && origTensorTy.getRank() == 2) {
-    auto newShape = mapShape(origTensorTy.getShape());
-    auto newTy = RankedTensorType::get(newShape, origTensorTy.getElementType());
+    auto fbTy = cast<RankedTensorType>(fallback.getType());
+    auto newShape = mapShape(fbTy.getShape());
+    auto newTy = RankedTensorType::get(newShape, fbTy.getElementType());
     Value res = createGenericOp(
-                    b, loc, "tt.trans", newTy, origVal,
+                    b, loc, "tt.trans", newTy, fallback,
                     {b.getNamedAttr("order", b.getDenseI32ArrayAttr({1, 0}))})
                     ->getResult(0);
     cache[origVal] = res;
     return res;
   }
-  return origVal;
+  cache[origVal] = fallback;
+  return fallback;
 }
 
 /// Canonicalize tt.load / tt.store ops inside a materialized SIMT scope so:
@@ -447,6 +829,96 @@ static Value rebuildPureTensorExprInScope(
 /// 3. Transposed 2D gathers ([D, N] where dim 0 is unit-stride make_range and
 ///    dim 1 is discrete) are rewritten into row-contiguous [N, D] loads inside
 ///    the scope plus tt.trans immediately outside the scope.
+/// Lightweight local CSE for pure scalar/tensor address ops inside a single
+/// scope.scope block so fused sibling loads (e.g. K and V in GQA/Chunk-GQA or
+/// K_nope/V in Sparse-MLA) share one identical 2D offset tensor -> minimal
+/// register pressure.
+static void csePureOpsInScopeBlock(Block &body) {
+  auto isPureCseOp = [](Operation *op) -> bool {
+    if (!op || op->getNumRegions() != 0 || op->getNumResults() != 1)
+      return false;
+    llvm::StringRef n = op->getName().getStringRef();
+    return n == "arith.constant" || n == "arith.trunci" || n == "arith.extsi" ||
+           n == "arith.extui" || n == "arith.index_cast" || n == "arith.addi" ||
+           n == "arith.subi" || n == "arith.muli" || n == "arith.maxsi" ||
+           n == "arith.minsi" || n == "arith.andi" || n == "arith.ori" ||
+           n == "arith.select" || n == "tt.make_range" || n == "tt.splat" ||
+           n == "tt.expand_dims" || n == "tt.broadcast" || n == "tt.trans" ||
+           n == "tt.reshape";
+  };
+  auto isCommutative = [](llvm::StringRef n) -> bool {
+    return n == "arith.addi" || n == "arith.muli" || n == "arith.maxsi" ||
+           n == "arith.minsi" || n == "arith.andi" || n == "arith.ori";
+  };
+  auto sameOp = [&](Operation *a, Operation *b) -> bool {
+    if (a->getName() != b->getName() ||
+        a->getNumOperands() != b->getNumOperands() ||
+        a->getResult(0).getType() != b->getResult(0).getType() ||
+        a->getAttrDictionary() != b->getAttrDictionary())
+      return false;
+    if (a->getNumOperands() == 2 && isCommutative(a->getName().getStringRef())) {
+      Value a0 = a->getOperand(0), a1 = a->getOperand(1);
+      Value b0 = b->getOperand(0), b1 = b->getOperand(1);
+      return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
+    }
+    for (unsigned i = 0; i < a->getNumOperands(); ++i)
+      if (a->getOperand(i) != b->getOperand(i))
+        return false;
+    return true;
+  };
+
+  SmallVector<Operation *, 32> seen;
+  for (Operation &op : llvm::make_early_inc_range(body)) {
+    if (!isPureCseOp(&op))
+      continue;
+    Operation *match = nullptr;
+    for (Operation *prev : seen) {
+      if (sameOp(prev, &op)) {
+        match = prev;
+        break;
+      }
+    }
+    if (match) {
+      op.getResult(0).replaceAllUsesWith(match->getResult(0));
+      op.erase();
+    } else {
+      seen.push_back(&op);
+    }
+  }
+}
+
+/// Flatten a scalar offset (peeling index_cast / trunci / extsi / extui and
+/// splitting arith.addi) into canonical leaf terms so sibling loads whose
+/// scalar bases were lowered differently (e.g. index_cast(addi(index_cast(a),
+/// index_cast(b))) from ImplicitPermute vs addi(trunci(a), b)) normalize to
+/// the exact same leaf set and CSE into one shared 2D offset tensor.
+static void flattenScalarOffsetTerms(Value v, SmallVectorImpl<Value> &terms,
+                                     unsigned depth = 0) {
+  if (!v || depth >= 16) {
+    if (v)
+      terms.push_back(v);
+    return;
+  }
+  Operation *def = v.getDefiningOp();
+  if (!def) {
+    terms.push_back(v);
+    return;
+  }
+  llvm::StringRef n = def->getName().getStringRef();
+  if ((n == "arith.index_cast" || n == "arith.trunci" || n == "arith.extsi" ||
+       n == "arith.extui") &&
+      def->getNumOperands() == 1) {
+    flattenScalarOffsetTerms(def->getOperand(0), terms, depth + 1);
+    return;
+  }
+  if (n == "arith.addi" && def->getNumOperands() == 2) {
+    flattenScalarOffsetTerms(def->getOperand(0), terms, depth + 1);
+    flattenScalarOffsetTerms(def->getOperand(1), terms, depth + 1);
+    return;
+  }
+  terms.push_back(v);
+}
+
 static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
   if (!scopeOp || scopeOp->getNumRegions() != 1 || scopeOp->getRegion(0).empty())
     return scopeOp;
@@ -469,24 +941,54 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
   DenseMap<unsigned, RankedTensorType> transposedReturnOrigTypes;
   SmallVector<Operation *, 4> opsToErase;
 
+  // Detect CV-attention indirect-gather loops (GQA / Chunk-GQA / Sparse-MLA)
+  // so we can apply LDG.b128-enabling i32 narrowing, loop-IV make_range
+  // anti-hoist, and safe row-mask elimination strictly to those loops.
+  const CvAttentionScopeInfo cvAttn = detectCvAttentionScope(scopeOp);
+  if (cvAttn.matched) {
+    scopeOp->setAttr("ascend.cv_attn_localize",
+                     UnitAttr::get(scopeOp->getContext()));
+  }
+
+  // Per-scope deduplication caches so sibling loads inside the same fused
+  // scope (e.g. K and V in GQA/Chunk-GQA or K_nope/V in MLA) share identical
+  // clamped tokens, scalar offset sums, and trailing ranges -> minimal
+  // register pressure (matching hand-written single-offset scopes).
+  DenseMap<Value, Value> scopeClampedTokCache;
+  SmallVector<std::pair<SmallVector<Value, 4>, Value>, 4> scopeScalarSumCache;
+  struct TrailingRangeKey {
+    int64_t rs = 0;
+    int64_t re = 0;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    unsigned width = 32;
+    bool operator==(const TrailingRangeKey &o) const {
+      return rs == o.rs && re == o.re && rows == o.rows && cols == o.cols &&
+             width == o.width;
+    }
+  };
+  SmallVector<std::pair<TrailingRangeKey, Value>, 4> scopeTrailingRangeCache;
+
   // Unify offset integer bitwidth across all memory ops inside the same fused
   // SIMT scope so shared row/column offsets CSE cleanly instead of materializing
-  // duplicate i32 + i64 offset tensors (which increases register pressure and
-  // causes stack spills on wide tiles like 64x256).
+  // duplicate i32 + i64 offset tensors. For CV-attention scopes, keep pure i32
+  // offsets so BiShengIR AxisInfo preserves contiguity=[1, D] -> LDG.b128.
   unsigned scopeMaxWidth = 32;
-  for (Operation *memOp : memOps) {
-    if (memOp->getNumOperands() < 1)
-      continue;
-    DecomposedPtrChain preChain = decomposePtrChain(memOp->getOperand(0));
-    if (!preChain.valid)
-      continue;
-    for (Value sOff : preChain.scalarOffsets)
-      if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
-        scopeMaxWidth = std::max(scopeMaxWidth, intTy.getWidth());
-    for (Value tOff : preChain.tensorOffsets)
-      if (auto tTy = dyn_cast<RankedTensorType>(tOff.getType()))
-        if (auto intTy = dyn_cast<IntegerType>(tTy.getElementType()))
+  if (!cvAttn.matched) {
+    for (Operation *memOp : memOps) {
+      if (memOp->getNumOperands() < 1)
+        continue;
+      DecomposedPtrChain preChain = decomposePtrChain(memOp->getOperand(0));
+      if (!preChain.valid)
+        continue;
+      for (Value sOff : preChain.scalarOffsets)
+        if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
           scopeMaxWidth = std::max(scopeMaxWidth, intTy.getWidth());
+      for (Value tOff : preChain.tensorOffsets)
+        if (auto tTy = dyn_cast<RankedTensorType>(tOff.getType()))
+          if (auto intTy = dyn_cast<IntegerType>(tTy.getElementType()))
+            scopeMaxWidth = std::max(scopeMaxWidth, intTy.getWidth());
+    }
   }
 
   for (Operation *memOp : memOps) {
@@ -570,66 +1072,149 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     if (canTranspose)
       std::swap(loadShape[0], loadShape[1]);
 
-    // Use the scope-unified integer offset bitwidth (i64 if any op in the
-    // fused scope uses i64, else i32) so shared offsets CSE across loads.
+    // Use the scope-unified integer offset bitwidth (pure i32 for CV-attention
+    // scopes to enable LDG.b128; i64 otherwise if any op uses i64).
     unsigned maxWidth = scopeMaxWidth;
-    for (Value sOff : chain.scalarOffsets)
-      if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
-        maxWidth = std::max(maxWidth, intTy.getWidth());
-    for (Value tOff : chain.tensorOffsets)
-      if (auto tTy = dyn_cast<RankedTensorType>(tOff.getType()))
-        if (auto intTy = dyn_cast<IntegerType>(tTy.getElementType()))
+    if (!cvAttn.matched) {
+      for (Value sOff : chain.scalarOffsets)
+        if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
           maxWidth = std::max(maxWidth, intTy.getWidth());
+      for (Value tOff : chain.tensorOffsets)
+        if (auto tTy = dyn_cast<RankedTensorType>(tOff.getType()))
+          if (auto intTy = dyn_cast<IntegerType>(tTy.getElementType()))
+            maxWidth = std::max(maxWidth, intTy.getWidth());
+    }
     OpBuilder b(memOp);
     Location loc = memOp->getLoc();
     IntegerType offIntTy = b.getIntegerType(maxWidth);
+    const bool narrowI32 = cvAttn.matched;
 
-    // 1. Sum scalar offsets (e.g. seq_start * sk_n + group * sk_h).
+    // 1. Sum scalar offsets (e.g. seq_start * sk_n + group * sk_h), flattening
+    //    index_cast / trunci / addi into canonical sorted leaf terms for
+    //    CV-attention scopes so K and V always CSE into ONE shared 2D offset!
     Value scalarOffSum;
-    for (Value sOff : chain.scalarOffsets) {
-      Value promoted = ensureIntType(b, loc, sOff, offIntTy);
-      scalarOffSum =
-          scalarOffSum
-              ? createGenericOp(b, loc, "arith.addi", offIntTy,
-                                {scalarOffSum, promoted})
-                    ->getResult(0)
-              : promoted;
+    if (!chain.scalarOffsets.empty()) {
+      SmallVector<Value, 4> flatScalars;
+      if (cvAttn.matched) {
+        for (Value sOff : chain.scalarOffsets)
+          flattenScalarOffsetTerms(sOff, flatScalars);
+        llvm::sort(flatScalars, [](Value a, Value b) {
+          return a.getAsOpaquePointer() < b.getAsOpaquePointer();
+        });
+      } else {
+        flatScalars = chain.scalarOffsets;
+      }
+      for (const auto &[keyVec, cachedSum] : scopeScalarSumCache) {
+        if (keyVec == flatScalars && cachedSum.getType() == offIntTy) {
+          scalarOffSum = cachedSum;
+          break;
+        }
+      }
+      if (!scalarOffSum) {
+        for (Value sOff : flatScalars) {
+          Value promoted = ensureIntType(b, loc, sOff, offIntTy);
+          scalarOffSum =
+              scalarOffSum
+                  ? createGenericOp(b, loc, "arith.addi", offIntTy,
+                                    {scalarOffSum, promoted})
+                        ->getResult(0)
+                  : promoted;
+        }
+        scopeScalarSumCache.push_back({flatScalars, scalarOffSum});
+      }
+    }
+
+    // Check early whether this CV-attention load has a provably redundant
+    // row-only `valid` mask:
+    //  - If row offset is already clamped via `select(pred1D, _, 0)` (MLA),
+    //    drop the mask directly without capturing `pred1D`!
+    //  - If `pred1D` is `tok >= 0` (GQA / Chunk-GQA), clamp `tok` via
+    //    `arith.maxsi(tok, 0)` directly inside the scope (no i1 SMEM capture).
+    //  - Otherwise fall back to `arith.select(predCol, rowOrGeneralOff, 0)`.
+    DenseMap<Value, Value> rebuildCache;
+    Value droppedRowMaskPred1D;
+    Value deferredSelectMaskPred1D;
+    if (isLoad && cvAttn.matched && memOp->getNumOperands() >= 2 &&
+        origShape.size() == 2) {
+      Value pred1D =
+          extractRowBroadcastPredicate1D(memOp->getOperand(1), canTranspose);
+      if (pred1D && cvAttn.scoreMaskedPreds.contains(pred1D)) {
+        bool alreadyClamped = llvm::any_of(
+            chain.tensorOffsets, [&](Value tOff) {
+              return isAlreadyZeroClampedByPred(tOff, pred1D);
+            });
+        if (alreadyClamped) {
+          droppedRowMaskPred1D = pred1D;
+        } else if (Value nonNegTok = extractNonNegativeToken1D(pred1D)) {
+          Value clampedTok = scopeClampedTokCache.lookup(nonNegTok);
+          if (!clampedTok) {
+            auto tokTy = cast<RankedTensorType>(nonNegTok.getType());
+            auto zeroDense = DenseElementsAttr::get(
+                tokTy, b.getIntegerAttr(tokTy.getElementType(), 0));
+            Value zeroTok =
+                createGenericOp(b, loc, "arith.constant", tokTy, {},
+                                {b.getNamedAttr("value", zeroDense)})
+                    ->getResult(0);
+            clampedTok = createGenericOp(b, loc, "arith.maxsi", tokTy,
+                                         {nonNegTok, zeroTok})
+                             ->getResult(0);
+            scopeClampedTokCache[nonNegTok] = clampedTok;
+          }
+          rebuildCache[nonNegTok] = clampedTok;
+          droppedRowMaskPred1D = pred1D;
+        } else {
+          deferredSelectMaskPred1D = pred1D;
+        }
+      }
     }
 
     // 2. Rebuild non-range tensor offsets and keep them at row-vector shape
     //    [loadShape[0], 1] before broadcasting to [loadShape[0], loadShape[1]]
     //    so AxisInfo sees constancy=[1, D] + contiguity=[1, D] -> [1, D].
-    DenseMap<Value, Value> rebuildCache;
     Value rowOrGeneralOff;
     Value trailingRangeOff;
 
+    int64_t trailingConstShift = 0;
     for (size_t idx = 0; idx < chain.tensorOffsets.size(); ++idx) {
-      int64_t s = 0, e = 0;
+      int64_t s = 0, e = 0, shift = 0;
       int detectedAxis =
           origShape.size() == 2
-              ? detectUnitMakeRangeAxis2D(chain.tensorOffsets[idx], s, e)
+              ? detectUnitMakeRangeAxis2D(chain.tensorOffsets[idx], s, e,
+                                          &shift)
               : -1;
       bool isTrailingUnitRange =
           origShape.size() == 2 &&
           ((canTranspose && static_cast<int>(idx) == rangeOffsetIdx) ||
            (!canTranspose && detectedAxis == 1));
       if (isTrailingUnitRange) {
+        trailingConstShift += shift;
         int64_t rs = canTranspose ? rangeStart : s;
         int64_t re = canTranspose ? rangeEnd : e;
-        auto range1DTy = RankedTensorType::get({re - rs}, b.getI32Type());
-        Value range1D =
-            createGenericOp(
-                b, loc, "tt.make_range", range1DTy, {},
-                {b.getNamedAttr("start", b.getI32IntegerAttr(rs)),
-                 b.getNamedAttr("end", b.getI32IntegerAttr(re))})
-                ->getResult(0);
-        range1D = ensureIntType(b, loc, range1D, offIntTy);
-        auto expTy = RankedTensorType::get({1, re - rs}, offIntTy);
-        Value exp = createGenericOp(
-                        b, loc, "tt.expand_dims", expTy, range1D,
-                        {b.getNamedAttr("axis", b.getI32IntegerAttr(0))})
-                        ->getResult(0);
-        Value bcast = ensureBroadcastToShape(b, loc, exp, loadShape);
+        TrailingRangeKey rKey{rs, re, loadShape[0], loadShape[1], maxWidth};
+        Value bcast;
+        for (const auto &[k, v] : scopeTrailingRangeCache) {
+          if (k == rKey) {
+            bcast = v;
+            break;
+          }
+        }
+        if (!bcast) {
+          auto range1DTy = RankedTensorType::get({re - rs}, b.getI32Type());
+          Value range1D =
+              createGenericOp(
+                  b, loc, "tt.make_range", range1DTy, {},
+                  {b.getNamedAttr("start", b.getI32IntegerAttr(rs)),
+                   b.getNamedAttr("end", b.getI32IntegerAttr(re))})
+                  ->getResult(0);
+          range1D = ensureIntType(b, loc, range1D, offIntTy);
+          auto expTy = RankedTensorType::get({1, re - rs}, offIntTy);
+          Value exp = createGenericOp(
+                          b, loc, "tt.expand_dims", expTy, range1D,
+                          {b.getNamedAttr("axis", b.getI32IntegerAttr(0))})
+                          ->getResult(0);
+          bcast = ensureBroadcastToShape(b, loc, exp, loadShape);
+          scopeTrailingRangeCache.push_back({rKey, bcast});
+        }
         trailingRangeOff =
             trailingRangeOff
                 ? createGenericOp(b, loc, "arith.addi", bcast.getType(),
@@ -650,7 +1235,8 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
         }
       }
       Value rebuilt = rebuildPureTensorExprInScope(
-          b, loc, rawOff, &body, /*swapAxes2D=*/canTranspose, rebuildCache);
+          b, loc, rawOff, &body, /*swapAxes2D=*/canTranspose, rebuildCache,
+          narrowI32, cvAttn.matched ? cvAttn.loopIV : Value());
       rebuilt = ensureIntType(b, loc, rebuilt, offIntTy);
       if (!rowOrGeneralOff) {
         rowOrGeneralOff = rebuilt;
@@ -667,6 +1253,47 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
                                           {rowOrGeneralOff, rebuilt})
                               ->getResult(0);
       }
+    }
+
+    // Fallback for non-`tok >= 0` row masks (e.g. `idx < kv_len`): clamp
+    // invalid row offsets to 0 via arith.select and emit an unmasked tt.load.
+    if (deferredSelectMaskPred1D && rowOrGeneralOff) {
+      auto rTy = cast<RankedTensorType>(rowOrGeneralOff.getType());
+      if (rTy.getRank() == 2 && rTy.getDimSize(0) == loadShape[0]) {
+        auto colMaskTy = RankedTensorType::get({loadShape[0], 1}, b.getI1Type());
+        Value predCol =
+            createGenericOp(b, loc, "tt.expand_dims", colMaskTy,
+                            deferredSelectMaskPred1D,
+                            {b.getNamedAttr("axis", b.getI32IntegerAttr(1))})
+                ->getResult(0);
+        Value clampMask = ensureBroadcastToShape(b, loc, predCol, rTy.getShape());
+        auto zeroDense = DenseElementsAttr::get(
+            rTy, b.getIntegerAttr(rTy.getElementType(), 0));
+        Value zeroTensor =
+            createGenericOp(b, loc, "arith.constant", rTy, {},
+                            {b.getNamedAttr("value", zeroDense)})
+                ->getResult(0);
+        rowOrGeneralOff =
+            createGenericOp(b, loc, "arith.select", rTy,
+                            {clampMask, rowOrGeneralOff, zeroTensor})
+                ->getResult(0);
+        droppedRowMaskPred1D = deferredSelectMaskPred1D;
+      }
+    }
+
+    if (trailingConstShift != 0) {
+      Value shiftCst =
+          createGenericOp(
+              b, loc, "arith.constant", offIntTy, {},
+              {b.getNamedAttr("value",
+                              b.getIntegerAttr(offIntTy, trailingConstShift))})
+              ->getResult(0);
+      scalarOffSum =
+          scalarOffSum
+              ? createGenericOp(b, loc, "arith.addi", offIntTy,
+                                {scalarOffSum, shiftCst})
+                    ->getResult(0)
+              : shiftCst;
     }
 
     if (scalarOffSum) {
@@ -709,38 +1336,64 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
                         {splatPtr, totalOffset})
             ->getResult(0);
 
-    // Rebuild mask/other (if present) inside scope so constants and 1D->2D
-    // mask broadcasts don't cross the scope boundary as 2D tensors.
+    // Rebuild mask/other (if present and not safely dropped) inside scope so
+    // constants and 1D->2D mask broadcasts don't cross the scope boundary.
     SmallVector<Value, 4> newOperands;
     newOperands.push_back(singleAddPtr);
-    for (unsigned opIdx = 1; opIdx < memOp->getNumOperands(); ++opIdx) {
-      Value opVal = memOp->getOperand(opIdx);
-      if (isa<RankedTensorType>(opVal.getType())) {
-        // For tt.store operand 1 is the stored value tensor, not a mask.
-        if (!isLoad && opIdx == 1) {
-          newOperands.push_back(opVal);
+    if (!droppedRowMaskPred1D) {
+      for (unsigned opIdx = 1; opIdx < memOp->getNumOperands(); ++opIdx) {
+        Value opVal = memOp->getOperand(opIdx);
+        if (isa<RankedTensorType>(opVal.getType())) {
+          // For tt.store operand 1 is the stored value tensor, not a mask.
+          if (!isLoad && opIdx == 1) {
+            newOperands.push_back(opVal);
+          } else {
+            newOperands.push_back(rebuildPureTensorExprInScope(
+                b, loc, opVal, &body, /*swapAxes2D=*/canTranspose, rebuildCache));
+          }
         } else {
-          newOperands.push_back(rebuildPureTensorExprInScope(
-              b, loc, opVal, &body, /*swapAxes2D=*/canTranspose, rebuildCache));
+          newOperands.push_back(opVal);
         }
-      } else {
-        newOperands.push_back(opVal);
       }
     }
 
-    if (!canTranspose) {
+    auto buildLoadAttrs = [&](size_t numOps) -> SmallVector<NamedAttribute, 8> {
+      SmallVector<NamedAttribute, 8> attrs;
+      for (NamedAttribute attr : memOp->getAttrs()) {
+        llvm::StringRef an = attr.getName().getValue();
+        if (an == "operandSegmentSizes" || an == "SimdDiscreteMask" ||
+            an == "ImplicitPermuteHandled")
+          continue;
+        attrs.push_back(attr);
+      }
+      int32_t hasMask = numOps >= 2 ? 1 : 0;
+      int32_t hasOther = numOps >= 3 ? 1 : 0;
+      attrs.push_back(b.getNamedAttr(
+          "operandSegmentSizes",
+          b.getDenseI32ArrayAttr({1, hasMask, hasOther})));
+      return attrs;
+    };
+
+    if (!canTranspose && newOperands.size() == memOp->getNumOperands()) {
       for (unsigned opIdx = 0; opIdx < newOperands.size(); ++opIdx)
         memOp->setOperand(opIdx, newOperands[opIdx]);
       memOp->removeAttr("ImplicitPermuteHandled");
       memOp->removeAttr("SimdDiscreteMask");
+    } else if (!canTranspose) {
+      // Operand count shrank (row mask eliminated): recreate clean 1-op tt.load.
+      auto origResTy = cast<RankedTensorType>(memOp->getResult(0).getType());
+      auto loadAttrs = buildLoadAttrs(newOperands.size());
+      Operation *newLoad = createGenericOp(b, loc, "tt.load", origResTy,
+                                           newOperands, loadAttrs);
+      memOp->getResult(0).replaceAllUsesWith(newLoad->getResult(0));
+      opsToErase.push_back(memOp);
     } else {
       auto origResTy = cast<RankedTensorType>(memOp->getResult(0).getType());
       auto newResTy =
           RankedTensorType::get(loadShape, origResTy.getElementType());
+      auto loadAttrs = buildLoadAttrs(newOperands.size());
       Operation *newLoad = createGenericOp(b, loc, "tt.load", newResTy,
-                                           newOperands, memOp->getAttrs());
-      newLoad->removeAttr("ImplicitPermuteHandled");
-      newLoad->removeAttr("SimdDiscreteMask");
+                                           newOperands, loadAttrs);
       for (unsigned retIdx : returnOperandIndices) {
         returnOp->setOperand(retIdx, newLoad->getResult(0));
         transposedReturnOrigTypes[retIdx] = origResTy;
@@ -763,6 +1416,11 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     if (op.use_empty())
       op.erase();
   }
+
+  // Deduplicate identical pure address arithmetic inside the scope so sibling
+  // loads (e.g. K and V in GQA/Chunk-GQA) share a single 2D offset tensor.
+  if (cvAttn.matched)
+    csePureOpsInScopeBlock(body);
 
   if (transposedReturnOrigTypes.empty())
     return scopeOp;
@@ -870,6 +1528,26 @@ static LogicalResult wrapAnchorRange(ArrayRef<Operation *> ops,
           escaping.push_back(result);
           break;
         }
+
+  // For CV-attention multi-gather ranges with >= 4 independent 2D tt.load
+  // outputs (e.g. Sparse-MLA 5-tensor kv0..kv3 + kv_tail), emit each 2D load
+  // as its own initial scope so the fusion pass packs them into <= 3-output /
+  // <= 48 KB scopes (matching BiShengIR hivm-bind-sub-block capacity).
+  SmallVector<Operation *, 8> multiDimLoads;
+  for (Value v : escaping) {
+    Operation *def = v.getDefiningOp();
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    if (def && def->getName().getStringRef() == "tt.load" && ty &&
+        ty.getRank() >= 2)
+      multiDimLoads.push_back(def);
+  }
+  if (multiDimLoads.size() >= 4 && multiDimLoads.size() == escaping.size()) {
+    for (Operation *loadOp : multiDimLoads) {
+      if (failed(wrapAnchorOperation(loadOp, superblockFactor)))
+        return failure();
+    }
+    return success();
+  }
 
   OpBuilder builder(insertionPoint);
   OperationState scopeState(insertionPoint->getLoc(), "scope.scope");
@@ -1008,6 +1686,21 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
         Operation *scopeA = &op;
         auto factorA =
             scopeA->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
+        auto scopeOutMetrics = [](Operation *s) -> std::pair<int64_t, int64_t> {
+          int64_t multiDim = 0;
+          int64_t totalBytes = 0;
+          for (Type t : s->getResultTypes()) {
+            if (auto st = dyn_cast<RankedTensorType>(t);
+                st && st.hasStaticShape()) {
+              if (st.getRank() >= 2)
+                ++multiDim;
+              int64_t elemBits = st.getElementType().getIntOrFloatBitWidth();
+              totalBytes += st.getNumElements() * ((elemBits + 7) / 8);
+            }
+          }
+          return {multiDim, totalBytes};
+        };
+        auto [multiDimA, bytesA] = scopeOutMetrics(scopeA);
         SmallVector<Operation *, 8> between;
         Operation *scopeB = nullptr;
         for (Operation *cur = scopeA->getNextNode(); cur;
@@ -1015,7 +1708,9 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
           if (isLocalSimtScopeOp(cur)) {
             auto factorB =
                 cur->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
-            if (factorA == factorB)
+            auto [multiDimB, bytesB] = scopeOutMetrics(cur);
+            if (factorA == factorB && (multiDimA + multiDimB) <= 3 &&
+                (bytesA + bytesB) <= 32768)
               scopeB = cur;
             break;
           }
@@ -1088,6 +1783,7 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
         }
         scopeB->erase();
         scopeA->erase();
+        csePureOpsInScopeBlock(fused->getRegion(0).front());
         canonicalizeSimtScopeMemoryOps(fused);
         changed = true;
         break;

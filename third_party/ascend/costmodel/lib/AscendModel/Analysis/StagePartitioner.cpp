@@ -4585,12 +4585,49 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
             ++returnedMultiDimTensorCount;
         }
       }
+      // Detect whether this multi-output 2D gather stage sits inside a
+      // CV-attention scf.for loop (2+ tt.dot + softmax exp/exp2 + tt.reduce):
+      // MaterializeSimtScopes canonicalizes those scopes to unmasked i32
+      // LDG.b128 loads, which compile cleanly even for 5-tensor MLA gathers
+      // (< 64 KB total). Non-attention >=4-tensor scopes stay guarded.
+      bool isCvAttentionMultiGather = false;
+      if (returnedMultiDimTensorCount >= 4 && !roots.empty() && roots.front()) {
+        Operation *parentLoop = roots.front()->getParentOp();
+        if (parentLoop && parentLoop->getName().getStringRef() == "scf.for" &&
+            parentLoop->getNumRegions() >= 1 &&
+            !parentLoop->getRegion(0).empty()) {
+          bool allReturnedFrom2DLoads = llvm::all_of(returned, [](Value v) {
+            Operation *def = v.getDefiningOp();
+            if (!def || def->getName().getStringRef() != "tt.load")
+              return false;
+            auto ty = llvm::dyn_cast<RankedTensorType>(v.getType());
+            return ty && ty.getRank() == 2;
+          });
+          if (allReturnedFrom2DLoads) {
+            int64_t dotCnt = 0;
+            bool hasExp = false, hasRed = false;
+            for (Operation &lop : parentLoop->getRegion(0).front()) {
+              llvm::StringRef ln = lop.getName().getStringRef();
+              if (ln == "tt.dot")
+                ++dotCnt;
+              else if (ln == "math.exp2" || ln == "math.exp")
+                hasExp = true;
+              else if (ln == "tt.reduce")
+                hasRed = true;
+            }
+            isCvAttentionMultiGather = (dotCnt >= 2 && hasExp && hasRed);
+          }
+        }
+      }
       // A local SIMT scope must materialize its output tile(s) across the
-      // SIMT->SIMD handoff bridge. Single tiles >= 64 KB (e.g. 64x512 bf16) or
-      // >= 4 concurrent 2D+ tensor outputs (e.g. 5-group split-dim KV gathers)
-      // exceed local scope bridge/hivm-bind-sub-block capacity in BiShengIR.
+      // SIMT->SIMD handoff bridge. Total concurrent loop-body handoff >= 64 KB
+      // (e.g. 64x512 bf16 or BLOCK_K=64 5-tensor MLA = 72 KB) or non-attention
+      // >= 4 concurrent 2D+ tensor outputs exceed local scope bridge /
+      // hivm-bind-sub-block capacity in BiShengIR. CV-attention multi-gather
+      // stages < 64 KB (e.g. BLOCK_K=32 5-tensor MLA = 36 KB) are split by
+      // MaterializeSimtScopes into <= 3-output / <= 32 KB chunks.
       if (stage.scopeOutputTensorBytes >= 65536 ||
-          returnedMultiDimTensorCount >= 4) {
+          (returnedMultiDimTensorCount >= 4 && !isCvAttentionMultiGather)) {
         stage.localSimtMaterializable = false;
         stage.localSimtFactors.clear();
         stage.simtAnchorIndices.clear();
