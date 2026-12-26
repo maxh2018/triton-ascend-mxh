@@ -4585,49 +4585,72 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
             ++returnedMultiDimTensorCount;
         }
       }
-      // Detect whether this multi-output 2D gather stage sits inside a
-      // CV-attention scf.for loop (2+ tt.dot + softmax exp/exp2 + tt.reduce):
-      // MaterializeSimtScopes canonicalizes those scopes to unmasked i32
-      // LDG.b128 loads, which compile cleanly even for 5-tensor MLA gathers
-      // (< 64 KB total). Non-attention >=4-tensor scopes stay guarded.
-      bool isCvAttentionMultiGather = false;
-      if (returnedMultiDimTensorCount >= 4 && !roots.empty() && roots.front()) {
-        Operation *parentLoop = roots.front()->getParentOp();
-        if (parentLoop && parentLoop->getName().getStringRef() == "scf.for" &&
-            parentLoop->getNumRegions() >= 1 &&
-            !parentLoop->getRegion(0).empty()) {
-          bool allReturnedFrom2DLoads = llvm::all_of(returned, [](Value v) {
-            Operation *def = v.getDefiningOp();
-            if (!def || def->getName().getStringRef() != "tt.load")
-              return false;
-            auto ty = llvm::dyn_cast<RankedTensorType>(v.getType());
-            return ty && ty.getRank() == 2;
-          });
-          if (allReturnedFrom2DLoads) {
-            int64_t dotCnt = 0;
-            bool hasExp = false, hasRed = false;
-            for (Operation &lop : parentLoop->getRegion(0).front()) {
-              llvm::StringRef ln = lop.getName().getStringRef();
-              if (ln == "tt.dot")
-                ++dotCnt;
-              else if (ln == "math.exp2" || ln == "math.exp")
-                hasExp = true;
-              else if (ln == "tt.reduce")
-                hasRed = true;
+      // Conservative legality guards for local SIMT scopes:
+      // 1. Total concurrent handoff >= 64 KB or >= 4 concurrent 2D+ outputs
+      //    (including 5-tensor MLA) exceed BiShengIR local scope capacity.
+      // 2. Shared KV outputs that feed BOTH a transpose (QK) and a direct dot
+      //    (PV) trigger BiShengIR TCB buffer-reuse slice aliasing -> disallow.
+      // 3. When runtime tensor arguments exceed signed 32-bit element range
+      //    (`ascend.cv_attn_i32_unsafe`) and the scope uses i64 address
+      //    arithmetic, disallow i64->i32 narrowing / local SIMT mix.
+      bool hasSharedTransAndDot = false;
+      for (Value value : returned) {
+        auto shaped = llvm::dyn_cast<ShapedType>(value.getType());
+        if (!shaped || shaped.getRank() < 2)
+          continue;
+        bool feedsTrans = false;
+        bool feedsDirectDot = false;
+        for (Operation *user : value.getUsers()) {
+          if (!user || inside.contains(user))
+            continue;
+          llvm::StringRef uname = user->getName().getStringRef();
+          if (uname == "tt.trans")
+            feedsTrans = true;
+          else if (uname == "tt.dot")
+            feedsDirectDot = true;
+        }
+        if (feedsTrans && feedsDirectDot) {
+          hasSharedTransAndDot = true;
+          break;
+        }
+      }
+      bool i32UnsafeWithI64Addr = false;
+      if (!roots.empty() && roots.front()) {
+        if (auto parentMod = roots.front()->getParentOfType<ModuleOp>();
+            parentMod && parentMod->hasAttr("ascend.cv_attn_i32_unsafe")) {
+          auto usesI64Address = [](Value ptr) {
+            llvm::SmallVector<std::pair<Value, unsigned>, 16> worklist;
+            llvm::DenseSet<Value> seen;
+            worklist.push_back({ptr, 0});
+            while (!worklist.empty()) {
+              auto [cur, depth] = worklist.pop_back_val();
+              if (!cur || depth > 8 || !seen.insert(cur).second)
+                continue;
+              Type elemTy = getElementTypeOrSelf(cur.getType());
+              if (auto intTy = llvm::dyn_cast<IntegerType>(elemTy);
+                  intTy && intTy.getWidth() > 32)
+                return true;
+              if (Operation *def = cur.getDefiningOp()) {
+                for (Value opnd : def->getOperands())
+                  worklist.push_back({opnd, depth + 1});
+              }
             }
-            isCvAttentionMultiGather = (dotCnt >= 2 && hasExp && hasRed);
+            return false;
+          };
+          for (Operation *op : inside) {
+            llvm::StringRef oname = op->getName().getStringRef();
+            if ((oname == "tt.load" || oname == "tt.store") &&
+                op->getNumOperands() >= 1 &&
+                usesI64Address(op->getOperand(0))) {
+              i32UnsafeWithI64Addr = true;
+              break;
+            }
           }
         }
       }
-      // A local SIMT scope must materialize its output tile(s) across the
-      // SIMT->SIMD handoff bridge. Total concurrent loop-body handoff >= 64 KB
-      // (e.g. 64x512 bf16 or BLOCK_K=64 5-tensor MLA = 72 KB) or non-attention
-      // >= 4 concurrent 2D+ tensor outputs exceed local scope bridge /
-      // hivm-bind-sub-block capacity in BiShengIR. CV-attention multi-gather
-      // stages < 64 KB (e.g. BLOCK_K=32 5-tensor MLA = 36 KB) are split by
-      // MaterializeSimtScopes into <= 3-output / <= 32 KB chunks.
       if (stage.scopeOutputTensorBytes >= 65536 ||
-          (returnedMultiDimTensorCount >= 4 && !isCvAttentionMultiGather)) {
+          returnedMultiDimTensorCount >= 4 || hasSharedTransAndDot ||
+          i32UnsafeWithI64Addr) {
         stage.localSimtMaterializable = false;
         stage.localSimtFactors.clear();
         stage.simtAnchorIndices.clear();
@@ -5737,9 +5760,27 @@ StageModeLegalityAnalysis::analyze(StagePartition &partition,
           ? std::min(maximum,
                      std::clamp<int64_t>(maximumScopeSuperblockFactor, 1, 64))
           : 1;
+  llvm::DenseSet<llvm::StringRef> unknownTripLoops;
+  for (const LogicalStage &s : partition.stages) {
+    if (s.features.hasLoop && s.features.unknownTripCountLoopCount > 0)
+      unknownTripLoops.insert(s.id);
+  }
   for (LogicalStage &stage : partition.stages) {
     stage.simdLegal = true;
     stage.simtLegal = true;
+    // Conservative guard: do not allow local SIMT mix inside loops whose trip
+    // count is completely unknown (fallback=1), where pipeline overlap cannot
+    // be reliably modeled.
+    bool insideUnknownTripLoop =
+        stage.features.unknownTripCountLoopCount > 0 ||
+        llvm::any_of(stage.enclosingLoopStages, [&](const std::string &lid) {
+          return unknownTripLoops.contains(lid);
+        });
+    if (insideUnknownTripLoop && stage.localSimtMaterializable) {
+      stage.localSimtMaterializable = false;
+      stage.localSimtFactors.clear();
+      stage.simtAnchorIndices.clear();
+    }
     bool requiresFactorOneLocalSimt = false;
     for (Operation *root : stage.operations) {
       root->walk([&](Operation *operation) {

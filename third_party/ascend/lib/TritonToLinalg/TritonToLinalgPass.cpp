@@ -2617,25 +2617,11 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
       }
     });
 
-    bool hasSharedTransposeAndMatmulResult = false;
     for (Value res : scopeOp->getResults()) {
-      bool feedsTranspose = false;
-      bool feedsMatmul = false;
       for (Operation *user : res.getUsers()) {
-        if (isa<linalg::TransposeOp>(user)) {
+        if (isa<linalg::TransposeOp>(user))
           user->removeAttr("implicit_load_permute");
-          feedsTranspose = true;
-        } else if (isa<linalg::MatmulOp>(user)) {
-          feedsMatmul = true;
-        }
       }
-      if (feedsTranspose && feedsMatmul)
-        hasSharedTransposeAndMatmulResult = true;
-    }
-    if (hasSharedTransposeAndMatmulResult) {
-      moduleOp->setAttr(
-          "ascend.cv_attn_disable_tcb_reuse",
-          IntegerAttr::get(IntegerType::get(&getContext(), 32), 1));
     }
   });
 

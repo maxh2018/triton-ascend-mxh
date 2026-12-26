@@ -969,12 +969,18 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
   };
   SmallVector<std::pair<TrailingRangeKey, Value>, 4> scopeTrailingRangeCache;
 
+  ModuleOp parentMod = scopeOp->getParentOfType<ModuleOp>();
+  const bool allowNarrowI32 =
+      cvAttn.matched &&
+      !(parentMod && parentMod->hasAttr("ascend.cv_attn_i32_unsafe"));
+
   // Unify offset integer bitwidth across all memory ops inside the same fused
   // SIMT scope so shared row/column offsets CSE cleanly instead of materializing
-  // duplicate i32 + i64 offset tensors. For CV-attention scopes, keep pure i32
-  // offsets so BiShengIR AxisInfo preserves contiguity=[1, D] -> LDG.b128.
+  // duplicate i32 + i64 offset tensors. For CV-attention scopes whose runtime
+  // tensor arguments fit in signed 32-bit element range, keep pure i32 offsets
+  // so BiShengIR AxisInfo preserves contiguity=[1, D] -> LDG.b128.
   unsigned scopeMaxWidth = 32;
-  if (!cvAttn.matched) {
+  if (!allowNarrowI32) {
     for (Operation *memOp : memOps) {
       if (memOp->getNumOperands() < 1)
         continue;
@@ -1073,9 +1079,9 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
       std::swap(loadShape[0], loadShape[1]);
 
     // Use the scope-unified integer offset bitwidth (pure i32 for CV-attention
-    // scopes to enable LDG.b128; i64 otherwise if any op uses i64).
+    // scopes proven within signed i32 element range; i64 otherwise).
     unsigned maxWidth = scopeMaxWidth;
-    if (!cvAttn.matched) {
+    if (!allowNarrowI32) {
       for (Value sOff : chain.scalarOffsets)
         if (auto intTy = dyn_cast<IntegerType>(sOff.getType()))
           maxWidth = std::max(maxWidth, intTy.getWidth());
@@ -1087,7 +1093,7 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
     OpBuilder b(memOp);
     Location loc = memOp->getLoc();
     IntegerType offIntTy = b.getIntegerType(maxWidth);
-    const bool narrowI32 = cvAttn.matched;
+    const bool narrowI32 = allowNarrowI32;
 
     // 1. Sum scalar offsets (e.g. seq_start * sk_n + group * sk_h), flattening
     //    index_cast / trunci / addi into canonical sorted leaf terms for

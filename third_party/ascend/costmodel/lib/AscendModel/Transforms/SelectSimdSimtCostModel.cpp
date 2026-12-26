@@ -361,6 +361,12 @@ struct SelectSimdSimtCostModelPass
           signalPassFailure();
           return;
         }
+        if (auto safe = object->getBoolean("i32_address_safe");
+            safe && !*safe) {
+          auto unitAttr = UnitAttr::get(&getContext());
+          analysisModule->setAttr("ascend.cv_attn_i32_unsafe", unitAttr);
+          module->setAttr("ascend.cv_attn_i32_unsafe", unitAttr);
+        }
         if (auto count =
                 object->getInteger("source_logical_program_count_hint"))
           options.sourceLogicalProgramCountHint = std::max<int64_t>(0, *count);
@@ -576,6 +582,7 @@ struct SelectSimdSimtCostModelPass
     reportJSON["effective_runtime_factor"] = effectiveRuntimeFactor;
     std::string json =
         llvm::formatv("{0}", llvm::json::Value(std::move(reportJSON))).str();
+    module->removeAttr("ascend.cv_attn_i32_unsafe");
     module->setAttr(kReportJSONAttr, builder.getStringAttr(json));
 
     if (failed(appendJSONLine(reportFile.getValue(), json)))

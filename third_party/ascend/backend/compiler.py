@@ -1395,6 +1395,11 @@ def _publish_route_transform_capability(metadata, opt) -> str:
             "argument_index": int(argument_index),
             "value": int(value),
         } for argument_index, value in getattr(opt, "auto_simt_runtime_scalar_values", ())],
+        "i32_address_safe": (
+            bool(getattr(opt, "auto_simt_i32_address_safe"))
+            if getattr(opt, "auto_simt_i32_address_safe", None) is not None
+            else True
+        ),
         "cv_aiv_subblock_count": (2 if physical_aic_cores > 0 and physical_vector_cores == 2 * physical_aic_cores
                                   and getattr(opt, "enable_auto_bind_sub_block", None) is not False
                                   and getattr(opt, "auto_tile_and_bind_subblock", True) else 1),
@@ -1886,8 +1891,6 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
                 raise BatchCompileError("MAPPING_OWNER_LOST", stage="ttadapter")
 
         _export_profile_metadata(mod, metadata)
-        if _get_then_remove_rc(mod, "ascend.cv_attn_disable_tcb_reuse") == 1:
-            metadata["disable_tightly_coupled_buffer_reuse"] = True
         linalg_text = _serialize_module(mod, opt)
         if "block_batching" in metadata:
             # Check the actual lowered GM helpers, not the presence of scan,
@@ -2969,6 +2972,11 @@ class NPUOptions:
     # pairs before cache lookup, so a different loop bound cannot reuse a
     # cost-model decision compiled for another bound.
     auto_simt_runtime_scalar_values: Tuple[Tuple[int, int], ...] = ()
+    # Whether all runtime tensor arguments fit strictly inside signed 32-bit
+    # element offsets (<= 2^31 - 1). Populated by get_runtime_compile_options
+    # so CV-attention i64->i32 offset narrowing is only enabled when proven
+    # overflow-free; out-of-range tensors disallow local SIMT mix cleanly.
+    auto_simt_i32_address_safe: Optional[bool] = None
     # Native AscendModel selection: Python only schedules the C++ passes.
     # Empty/"off" disables the route model; "auto" selects, "report" dumps.
     auto_simt_scope_mode: str = ""
@@ -3520,21 +3528,40 @@ class AscendBackend(BaseBackend):
         if compile_mode != "simd_simt":
             return {}
         explicit = options.get("auto_simt_runtime_scalar_values")
-        # parse_options defaults this field to an empty tuple and some launch
-        # paths feed that default back through the binder.  Empty therefore
-        # means "not supplied"; only a non-empty value is an explicit override.
-        if explicit:
-            return {"auto_simt_runtime_scalar_values": tuple(tuple(pair) for pair in explicit)}
+        explicit_i32_safe = options.get("auto_simt_i32_address_safe")
 
         values = []
+        i32_address_safe = True
         ttir_argument_index = 0
         for (_, value), spec in zip(bound_args.items(), specialization):
             if spec[0] == "constexpr":
                 continue
             if isinstance(value, int) and not isinstance(value, bool):
                 values.append((ttir_argument_index, int(value)))
+            elif hasattr(value, "shape") and hasattr(value, "stride"):
+                try:
+                    shape = value.shape
+                    strides = value.stride()
+                    max_elem_offset = sum(
+                        (max(int(dim), 1) - 1) * abs(int(st))
+                        for dim, st in zip(shape, strides)
+                    )
+                    numel = int(value.numel()) if hasattr(value, "numel") else 0
+                    if max_elem_offset > 0x7FFFFFFF or numel > 0x7FFFFFFF:
+                        i32_address_safe = False
+                except Exception:
+                    i32_address_safe = False
             ttir_argument_index += 1
-        return {"auto_simt_runtime_scalar_values": tuple(values)}
+        result = {}
+        if explicit:
+            result["auto_simt_runtime_scalar_values"] = tuple(tuple(pair) for pair in explicit)
+        else:
+            result["auto_simt_runtime_scalar_values"] = tuple(values)
+        if explicit_i32_safe is not None:
+            result["auto_simt_i32_address_safe"] = bool(explicit_i32_safe)
+        else:
+            result["auto_simt_i32_address_safe"] = i32_address_safe
+        return result
 
     def parse_options(self, opts) -> Any:
         # TODO: get available targets when building options?
