@@ -4644,9 +4644,160 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   recordRouteCost(routes->allSimd, kAllSimd);
   for (auto &[factor, plan] : routes->allSimtFactorPlans)
     recordRouteCost(plan, kAllSimtOnly);
-  for (StageRoutePlan &plan : routes->mixedFactorPlans)
+
+  // Explicit Mixed-route allowlist gate:
+  // Only kernels matching a vetted, physically modeled Mix pattern class are
+  // permitted to materialize `mixed_simd_simt`.  All other kernels mark
+  // `mixed_simd_simt` illegal so the route model chooses strictly between
+  // `all_simd` and `all_simt_only`.
+  // Currently enabled allowlist classes:
+  //   1. `cv_indirect_gather_softmax_loop`:
+  //      - Enclosing `loop_carried_recurrence` with loop-carried data dep and
+  //        known trip count (`unknownTripCountLoopCount == 0`);
+  //      - >= 1 loop-body semi-structured indirect gather load (rowBytes >= 32B)
+  //        offloaded to a materializable `local_simt_scope` (already guarded in
+  //        StagePartitioner against MLA >=4 tensors / >=64KB / shared KV
+  //        trans+dot aliasing and runtime i32 overflow);
+  //      - >= 2 Cube `tt.dot` ops executing on SIMD inside that loop;
+  //      - Loop-carried Softmax recurrence (`math.exp`/`math.exp2` plus
+  //        reduction/max op inside that loop);
+  //      - Every local SIMT scope chosen by the plan belongs to a matched loop.
+  // Future vetted pattern classes (e.g., `solve_tril_recurrence`) can be
+  // registered here as additional matchers.
+  enum class MixedAllowlistRule {
+    None,
+    CvIndirectGatherSoftmaxLoop,
+  };
+  auto stringifyAllowlistRule = [](MixedAllowlistRule rule) -> llvm::StringRef {
+    switch (rule) {
+    case MixedAllowlistRule::CvIndirectGatherSoftmaxLoop:
+      return "cv_indirect_gather_softmax_loop";
+    case MixedAllowlistRule::None:
+    default:
+      return "none";
+    }
+  };
+  auto matchesCvIndirectGatherSoftmaxLoop =
+      [&](const StageRoutePlan &plan) -> bool {
+    if (!plan.legal ||
+        plan.implementations.size() != routes->stages.size() ||
+        partition->stages.size() != routes->stages.size())
+      return false;
+
+    llvm::StringSet<> allowedLoopIds;
+    for (size_t loopIdx = 0; loopIdx < routes->stages.size(); ++loopIdx) {
+      const LogicalStageCost &loopStage = routes->stages[loopIdx];
+      if (loopStage.model != "loop_carried_recurrence" ||
+          !loopStage.features.hasLoop ||
+          !loopStage.features.hasLoopCarriedDataDependency ||
+          loopStage.features.unknownTripCountLoopCount > 0)
+        continue;
+
+      int64_t localSimtSemiGatherCount = 0;
+      int64_t simdDotOpCount = 0;
+      bool hasExpOp = false;
+      bool hasSoftmaxReduceOrMax = false;
+
+      for (size_t idx = 0; idx < routes->stages.size(); ++idx) {
+        const LogicalStageCost &st = routes->stages[idx];
+        if (!llvm::is_contained(st.enclosingLoopStages, loopStage.id))
+          continue;
+        const LogicalStage &partStage = partition->stages[idx];
+        const StageImplementation &impl = plan.implementations[idx];
+
+        if (st.features.hasReduction)
+          hasSoftmaxReduceOrMax = true;
+        for (Operation *root : partStage.operations) {
+          if (!root)
+            continue;
+          root->walk([&](Operation *op) {
+            llvm::StringRef name = op->getName().getStringRef();
+            if (name == "tt.dot" && impl.mode == StageMode::SIMD)
+              ++simdDotOpCount;
+            else if (name == "math.exp" || name == "math.exp2")
+              hasExpOp = true;
+            else if (name == "tt.reduce" || name == "arith.maximumf" ||
+                     name == "arith.maxnumf")
+              hasSoftmaxReduceOrMax = true;
+          });
+        }
+
+        if (st.model == "partial_continuous_tile_memory" &&
+            impl.mode == StageMode::SIMT && impl.localScope &&
+            partStage.localSimtMaterializable) {
+          const StageImplementationCost *sel = nullptr;
+          for (const StageImplementationCost &cand : st.implementations) {
+            if (cand.implementation.mode == impl.mode &&
+                cand.implementation.localScope == impl.localScope &&
+                cand.implementation.superblockFactor == impl.superblockFactor) {
+              sel = &cand;
+              break;
+            }
+          }
+          if (sel && sel->resources.semiStructuredMemoryClaimed &&
+              !sel->semiStructuredOps.empty()) {
+            bool hasLoadRowGe32 = false;
+            for (const SemiStructuredOpDesc &op : sel->semiStructuredOps) {
+              if (op.isCompanionContiguous || op.isStore)
+                continue;
+              const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+              const int64_t rowB = std::max<int64_t>(1, op.activeCols * eb);
+              if (rowB >= 32) {
+                hasLoadRowGe32 = true;
+                break;
+              }
+            }
+            if (hasLoadRowGe32)
+              ++localSimtSemiGatherCount;
+          }
+        }
+      }
+
+      if (localSimtSemiGatherCount >= 1 && simdDotOpCount >= 2 && hasExpOp &&
+          hasSoftmaxReduceOrMax)
+        allowedLoopIds.insert(loopStage.id);
+    }
+
+    if (allowedLoopIds.empty())
+      return false;
+
+    int64_t totalLocalSimtStages = 0;
+    for (size_t idx = 0; idx < routes->stages.size(); ++idx) {
+      const StageImplementation &impl = plan.implementations[idx];
+      if (impl.mode == StageMode::SIMT && impl.localScope) {
+        ++totalLocalSimtStages;
+        const bool inAllowedLoop = llvm::any_of(
+            routes->stages[idx].enclosingLoopStages,
+            [&](const std::string &lid) { return allowedLoopIds.contains(lid); });
+        if (!inAllowedLoop)
+          return false;
+      }
+    }
+    return totalLocalSimtStages > 0;
+  };
+  auto enforceMixedAllowlist = [&](StageRoutePlan &plan) {
+    if (!plan.legal)
+      return;
+    MixedAllowlistRule matched = MixedAllowlistRule::None;
+    if (matchesCvIndirectGatherSoftmaxLoop(plan))
+      matched = MixedAllowlistRule::CvIndirectGatherSoftmaxLoop;
+    // Future: else if (matchesSolveTrilRecurrence(plan)) matched = ...;
+    if (matched == MixedAllowlistRule::None) {
+      plan.legal = false;
+      plan.totalCycles = 0.0;
+      plan.diagnostic<std::string>("mixed_allowlist_rule") =
+          "rejected_not_in_allowlist";
+      return;
+    }
+    plan.diagnostic<std::string>("mixed_allowlist_rule") =
+        stringifyAllowlistRule(matched).str();
+  };
+  for (StageRoutePlan &plan : routes->mixedFactorPlans) {
+    enforceMixedAllowlist(plan);
     recordRouteCost(plan, kMixedSimdSimt);
+  }
   recordRouteCost(routes->allSimt, kAllSimtOnly);
+  enforceMixedAllowlist(routes->mixed);
   recordRouteCost(routes->mixed, kMixedSimdSimt);
   return std::move(*routes);
 }
