@@ -4654,10 +4654,15 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   //   1. `cv_indirect_gather_softmax_loop`:
   //      - Enclosing `loop_carried_recurrence` with loop-carried data dep and
   //        known trip count (`unknownTripCountLoopCount == 0`);
+  //      - No explicit SIMD direct GM-to-L1 row-gather hint
+  //        (`annotation.mark {hivm.enable_l1_gather = true}`) inside the loop;
   //      - >= 1 loop-body semi-structured indirect gather load (rowBytes >= 32B)
   //        offloaded to a materializable `local_simt_scope` (already guarded in
   //        StagePartitioner against MLA >=4 tensors / >=64KB / shared KV
   //        trans+dot aliasing and runtime i32 overflow);
+  //      - When >= 2 local-SIMT gather stages exist in the loop, they must be
+  //        co-located in the same block with no SIMD `tt.dot` between them so
+  //        MaterializeSimtScopes can fuse them into one SIMT scope;
   //      - >= 2 Cube `tt.dot` ops executing on SIMD inside that loop;
   //      - Loop-carried Softmax recurrence (`math.exp`/`math.exp2` plus
   //        reduction/max op inside that loop);
@@ -4693,10 +4698,34 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           loopStage.features.unknownTripCountLoopCount > 0)
         continue;
 
+      // Reject loops that explicitly opt into the SIMD GM-to-L1 row-gather
+      // fast path (`al.compile_hint(..., "hivm.enable_l1_gather", True)`).
+      bool hasExplicitL1GatherHint = false;
+      for (Operation *loopRoot : partition->stages[loopIdx].operations) {
+        if (!loopRoot)
+          continue;
+        loopRoot->walk([&](Operation *op) {
+          if (op->getName().getStringRef() != "annotation.mark")
+            return;
+          if (Attribute attr = op->getAttr("hivm.enable_l1_gather")) {
+            if (auto bAttr = dyn_cast<BoolAttr>(attr)) {
+              if (bAttr.getValue())
+                hasExplicitL1GatherHint = true;
+            } else {
+              hasExplicitL1GatherHint = true;
+            }
+          }
+        });
+      }
+      if (hasExplicitL1GatherHint)
+        continue;
+
       int64_t localSimtSemiGatherCount = 0;
       int64_t simdDotOpCount = 0;
       bool hasExpOp = false;
       bool hasSoftmaxReduceOrMax = false;
+      SmallVector<Operation *, 4> simdDotOps;
+      SmallVector<Operation *, 4> localSimtGatherOps;
 
       for (size_t idx = 0; idx < routes->stages.size(); ++idx) {
         const LogicalStageCost &st = routes->stages[idx];
@@ -4712,13 +4741,15 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
             continue;
           root->walk([&](Operation *op) {
             llvm::StringRef name = op->getName().getStringRef();
-            if (name == "tt.dot" && impl.mode == StageMode::SIMD)
+            if (name == "tt.dot" && impl.mode == StageMode::SIMD) {
               ++simdDotOpCount;
-            else if (name == "math.exp" || name == "math.exp2")
+              simdDotOps.push_back(op);
+            } else if (name == "math.exp" || name == "math.exp2") {
               hasExpOp = true;
-            else if (name == "tt.reduce" || name == "arith.maximumf" ||
-                     name == "arith.maxnumf")
+            } else if (name == "tt.reduce" || name == "arith.maximumf" ||
+                       name == "arith.maxnumf") {
               hasSoftmaxReduceOrMax = true;
+            }
           });
         }
 
@@ -4747,11 +4778,57 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                 break;
               }
             }
-            if (hasLoadRowGe32)
+            if (hasLoadRowGe32) {
               ++localSimtSemiGatherCount;
+              Operation *anchorOp = nullptr;
+              for (Operation *root : partStage.operations) {
+                if (root && root->getName().getStringRef() == "tt.load") {
+                  anchorOp = root;
+                  break;
+                }
+              }
+              if (!anchorOp && !partStage.operations.empty())
+                anchorOp = partStage.operations.front();
+              if (anchorOp)
+                localSimtGatherOps.push_back(anchorOp);
+            }
           }
         }
       }
+
+      // Guard against split K/V gathers separated across a Cube `tt.dot`
+      // (which cannot merge into a single SIMT scope and incur 2x handoff
+      // barrier overhead per loop iteration).
+      bool splitGatherAcrossDot = false;
+      if (localSimtGatherOps.size() >= 2) {
+        Block *gatherBlock = localSimtGatherOps.front()->getBlock();
+        Operation *firstGather = localSimtGatherOps.front();
+        Operation *lastGather = localSimtGatherOps.front();
+        for (Operation *gOp : localSimtGatherOps) {
+          if (!gatherBlock || !gOp || gOp->getBlock() != gatherBlock) {
+            splitGatherAcrossDot = true;
+            break;
+          }
+          if (gOp->isBeforeInBlock(firstGather))
+            firstGather = gOp;
+          if (lastGather->isBeforeInBlock(gOp))
+            lastGather = gOp;
+        }
+        if (!splitGatherAcrossDot && gatherBlock) {
+          for (Operation *dotOp : simdDotOps) {
+            Operation *dotInBlock = dotOp;
+            while (dotInBlock && dotInBlock->getBlock() != gatherBlock)
+              dotInBlock = dotInBlock->getParentOp();
+            if (dotInBlock && firstGather->isBeforeInBlock(dotInBlock) &&
+                dotInBlock->isBeforeInBlock(lastGather)) {
+              splitGatherAcrossDot = true;
+              break;
+            }
+          }
+        }
+      }
+      if (splitGatherAcrossDot)
+        continue;
 
       if (localSimtSemiGatherCount >= 1 && simdDotOpCount >= 2 && hasExpOp &&
           hasSoftmaxReduceOrMax)
