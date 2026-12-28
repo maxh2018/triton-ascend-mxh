@@ -3410,6 +3410,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
     int64_t loopIters = 1;
     bool hasUnknownTripCount = false;
     int64_t maxGatherRowBytes = 0;
+    int64_t maxGatherSegments = 0;
     bool has8BitGather = false;
     int64_t localSimtGatherStages = 0;
   };
@@ -3428,6 +3429,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
     int64_t localSimtCount = 0;
     int64_t maxIters = 1;
     int64_t maxRowB = 0;
+    int64_t maxSegments = 0;
     bool has8Bit = false;
 
     for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
@@ -3453,6 +3455,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
           if (rowB >= 32) {
             hasLoadRowGe32 = true;
             maxRowB = std::max(maxRowB, rowB);
+            maxSegments = std::max(maxSegments, op.totalSegments);
             if (op.elementBits <= 8)
               has8Bit = true;
           }
@@ -3475,6 +3478,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       entry.hasUnknownTripCount =
           (loopStage.features.unknownTripCountLoopCount > 0);
       entry.maxGatherRowBytes = maxRowB;
+      entry.maxGatherSegments = maxSegments;
       entry.has8BitGather = has8Bit;
       entry.localSimtGatherStages = localSimtCount;
       matchedLoops.push_back(std::move(entry));
@@ -3595,6 +3599,19 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       else if (ml.maxGatherRowBytes <= 256)
         ldgScale = (matchedLoops.size() == 1 ? 0.28 : 0.65);
       ldgScale *= warpStarvationScale;
+      // Small-tile (BLOCK_N <= 32) wide-row (rowBytes > 128B, e.g. D >= 128)
+      // gathers double the loop iteration count and per-iteration SIMT-SIMD
+      // SMEM handoff frequency; when combined with sub-full warp concurrency
+      // (num_warps < 32, e.g. nw=16 vs nw=32), each warp issues multiple
+      // gather rows without amortizing the scope boundary overhead.
+      if (ml.maxGatherSegments > 0 && ml.maxGatherSegments <= 32 &&
+          ml.maxGatherRowBytes > 128 && baseWarps < 32) {
+        const double smallTileSubWarpScale =
+            1.0 + 0.40 * std::clamp((32.0 - static_cast<double>(baseWarps)) /
+                                        16.0,
+                                    0.0, 1.0);
+        ldgScale *= smallTileSubWarpScale;
+      }
       const double tMemMixed = ldgScale * tSimtGather + mte2Scale * tSimdGather;
       // For a proven single-iteration loop (it == 1), both all_simd and
       // mixed_simd_simt execute the exact same post-gather SIMD AIC + AIV body
