@@ -3412,6 +3412,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
     int64_t maxGatherRowBytes = 0;
     int64_t maxGatherSegments = 0;
     bool has8BitGather = false;
+    bool allGathersUnmasked = true;
     int64_t localSimtGatherStages = 0;
   };
   llvm::SmallVector<MatchedCvLoop, 4> matchedLoops;
@@ -3431,6 +3432,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
     int64_t maxRowB = 0;
     int64_t maxSegments = 0;
     bool has8Bit = false;
+    bool allUnmasked = true;
 
     for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
       const LogicalStageCost &st = costTable.stages[idx];
@@ -3458,6 +3460,8 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
             maxSegments = std::max(maxSegments, op.totalSegments);
             if (op.elementBits <= 8)
               has8Bit = true;
+            if (op.maskKind != SemiStructuredMaskKind::None)
+              allUnmasked = false;
           }
         }
         if (hasLoadRowGe32) {
@@ -3480,6 +3484,7 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       entry.maxGatherRowBytes = maxRowB;
       entry.maxGatherSegments = maxSegments;
       entry.has8BitGather = has8Bit;
+      entry.allGathersUnmasked = allUnmasked;
       entry.localSimtGatherStages = localSimtCount;
       matchedLoops.push_back(std::move(entry));
     }
@@ -3567,8 +3572,15 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       }
     }
 
-    const double mte2Scale =
+    double mte2Scale =
         provenSingleIter ? (causalZeroPrefix ? 0.62 : 0.50) : 0.58;
+    // Unmasked wide-row (>128B, i.e., >=2 full 128B cachelines per row)
+    // indirect gathers avoid per-row MTE2 predication / zero-fill overhead in
+    // HIVM, substantially boosting SIMD DMA throughput over masked gathers.
+    const bool unmaskedWideRow =
+        ml.allGathersUnmasked && ml.maxGatherRowBytes > 128;
+    if (unmaskedWideRow)
+      mte2Scale *= 0.72;
     double newLoopTotal = oldLoopTotal;
 
     if (plan.candidate == StageKernelRouteKind::AllSIMD) {
@@ -3597,7 +3609,9 @@ static void applyCvIndirectLoopPipelineModel(StageRoutePlan &plan,
       else if (ml.maxGatherRowBytes <= 128)
         ldgScale = 0.26;
       else if (ml.maxGatherRowBytes <= 256)
-        ldgScale = (matchedLoops.size() == 1 ? 0.28 : 0.65);
+        ldgScale = (matchedLoops.size() == 1
+                        ? (unmaskedWideRow ? 0.55 : 0.28)
+                        : 0.65);
       ldgScale *= warpStarvationScale;
       // Small-tile (BLOCK_N <= 32) wide-row (rowBytes > 128B, e.g. D >= 128)
       // gathers double the loop iteration count and per-iteration SIMT-SIMD
