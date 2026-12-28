@@ -1666,20 +1666,97 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
            n == "arith.addi" || n == "arith.subi" || n == "arith.muli" ||
            n == "tt.addptr";
   };
-  auto opDependsOnSet = [](Operation *root,
-                           const DenseSet<Operation *> &producers) -> bool {
-    bool depends = false;
-    root->walk([&](Operation *nested) {
-      for (Value operand : nested->getOperands()) {
-        if (Operation *def = operand.getDefiningOp();
-            def && producers.contains(def)) {
-          depends = true;
-          return WalkResult::interrupt();
-        }
+  auto isPureHoistablePrepOp = [](Operation *op) -> bool {
+    if (!op || op->getNumRegions() != 0 ||
+        op->hasTrait<OpTrait::IsTerminator>())
+      return false;
+    llvm::StringRef n = op->getName().getStringRef();
+    if (n.starts_with("arith."))
+      return true;
+    return n == "tt.trans" || n == "tt.reshape" || n == "tt.expand_dims" ||
+           n == "tt.broadcast" || n == "tt.splat" || n == "tt.addptr" ||
+           n == "tt.make_range" || n == "tt.bitcast" || n == "tt.fp_to_fp" ||
+           n == "tt.int_to_ptr" || n == "tt.ptr_to_int";
+  };
+  auto isReadOnlySimtScope = [](Operation *scopeOp) -> bool {
+    if (!scopeOp || scopeOp->getNumRegions() != 1)
+      return false;
+    bool readOnly = true;
+    scopeOp->getRegion(0).walk([&](Operation *nested) {
+      llvm::StringRef n = nested->getName().getStringRef();
+      if (n == "tt.store" || n == "tt.atomic_rmw" || n == "tt.atomic_cas" ||
+          n == "memref.store" || n == "memref.atomic_rmw" ||
+          n == "linalg.copy" || n == "func.call" || n == "tt.call" ||
+          (n.starts_with("hivm.") && n.contains("store"))) {
+        readOnly = false;
+        return WalkResult::interrupt();
       }
       return WalkResult::advance();
     });
-    return depends;
+    return readOnly;
+  };
+  auto isSafeToHoistReadOnlyScopeAcross = [](Operation *op) -> bool {
+    if (!op || op->hasTrait<OpTrait::IsTerminator>())
+      return false;
+    bool safe = true;
+    op->walk([&](Operation *nested) {
+      llvm::StringRef n = nested->getName().getStringRef();
+      if (n == "scope.scope") {
+        safe = false;
+        return WalkResult::interrupt();
+      }
+      if (n.starts_with("arith.") || n.starts_with("math.") ||
+          n == "annotation.mark" || n == "tt.dot" || n == "tt.trans" ||
+          n == "tt.reshape" || n == "tt.expand_dims" || n == "tt.broadcast" ||
+          n == "tt.splat" || n == "tt.addptr" || n == "tt.make_range" ||
+          n == "tt.reduce" || n == "tt.reduce.return" || n == "tt.fp_to_fp" ||
+          n == "tt.bitcast" || n == "tt.int_to_ptr" || n == "tt.ptr_to_int" ||
+          n == "tt.load" || n == "tt.clampf" || n == "tt.precise_divf" ||
+          n == "tt.precise_sqrt")
+        return WalkResult::advance();
+      safe = false;
+      return WalkResult::interrupt();
+    });
+    return safe;
+  };
+  auto collectHoistableDepsInBetween =
+      [&](Operation *scopeA, Operation *scopeB,
+          const SmallVectorImpl<Operation *> &between,
+          DenseSet<Operation *> &hoistDepsOut) -> bool {
+    DenseSet<Operation *> betweenSet(between.begin(), between.end());
+    SmallVector<Operation *, 8> worklist;
+    bool ok = true;
+    scopeB->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def)
+          continue;
+        if (def == scopeA) {
+          ok = false;
+          return WalkResult::interrupt();
+        }
+        if (betweenSet.contains(def) && hoistDepsOut.insert(def).second)
+          worklist.push_back(def);
+      }
+      return WalkResult::advance();
+    });
+    if (!ok)
+      return false;
+    while (!worklist.empty()) {
+      Operation *cur = worklist.pop_back_val();
+      if (!isPureHoistablePrepOp(cur))
+        return false;
+      for (Value operand : cur->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def)
+          continue;
+        if (def == scopeA)
+          return false;
+        if (betweenSet.contains(def) && hoistDepsOut.insert(def).second)
+          worklist.push_back(def);
+      }
+    }
+    return true;
   };
 
   module.walk([&](Block *block) {
@@ -1707,8 +1784,9 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
           return {multiDim, totalBytes};
         };
         auto [multiDimA, bytesA] = scopeOutMetrics(scopeA);
-        SmallVector<Operation *, 8> between;
+        SmallVector<Operation *, 32> between;
         Operation *scopeB = nullptr;
+        bool crossedNonTrivial = false;
         for (Operation *cur = scopeA->getNextNode(); cur;
              cur = cur->getNextNode()) {
           if (isLocalSimtScopeOp(cur)) {
@@ -1716,26 +1794,28 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
                 cur->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
             auto [multiDimB, bytesB] = scopeOutMetrics(cur);
             if (factorA == factorB && (multiDimA + multiDimB) <= 3 &&
-                (bytesA + bytesB) <= 32768)
+                (bytesA + bytesB) <= 32768 &&
+                (!crossedNonTrivial || isReadOnlySimtScope(cur)))
               scopeB = cur;
             break;
           }
-          if (!isPurePostScopeOp(cur))
-            break;
+          if (!isPurePostScopeOp(cur)) {
+            if (!isSafeToHoistReadOnlyScopeAcross(cur))
+              break;
+            crossedNonTrivial = true;
+          }
           between.push_back(cur);
         }
         if (!scopeB)
           continue;
 
-        DenseSet<Operation *> priorOps;
-        priorOps.insert(scopeA);
-        for (Operation *bOp : between)
-          priorOps.insert(bOp);
-        if (opDependsOnSet(scopeB, priorOps))
+        DenseSet<Operation *> hoistDeps;
+        if (!collectHoistableDepsInBetween(scopeA, scopeB, between, hoistDeps))
           continue;
 
-        // Sink intervening pure ops (e.g. tt.trans of scopeA) right after
-        // scopeB, then merge scopeA + scopeB into one scope.scope.
+        // Hoist pure address/mask prep ops needed by scopeB right before
+        // scopeA (preserving relative order), then merge scopeA + scopeB into
+        // one fused scope.scope while keeping remaining intervening ops after.
         Block &bodyA = scopeA->getRegion(0).front();
         Block &bodyB = scopeB->getRegion(0).front();
         Operation *retA = &bodyA.back();
@@ -1743,6 +1823,14 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
         if (retA->getName().getStringRef() != "scope.return" ||
             retB->getName().getStringRef() != "scope.return")
           continue;
+
+        SmallVector<Operation *, 32> remainingBetween;
+        for (Operation *bOp : between) {
+          if (hoistDeps.contains(bOp))
+            bOp->moveBefore(scopeA);
+          else
+            remainingBetween.push_back(bOp);
+        }
 
         SmallVector<Value, 4> combinedReturns;
         SmallVector<Type, 4> combinedTypes;
@@ -1783,7 +1871,7 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
               fused->getResult(numA + idx));
 
         Operation *insertAfter = fused;
-        for (Operation *bOp : between) {
+        for (Operation *bOp : remainingBetween) {
           bOp->moveAfter(insertAfter);
           insertAfter = bOp;
         }
@@ -1796,6 +1884,36 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
       }
     }
   });
+
+  // Erase stale SIMD `hivm.enable_l1_gather` hints attached to tensors whose
+  // producer load was offloaded to a local SIMT scope (or a direct fp cast of
+  // it), since SIMT scopes bypass the SIMD MTE2 GM-to-L1 row-gather path.
+  SmallVector<Operation *, 4> staleL1GatherMarks;
+  module.walk([&](Operation *op) {
+    if (op->getName().getStringRef() != "annotation.mark" ||
+        !op->hasAttr("hivm.enable_l1_gather") || op->getNumOperands() < 1)
+      return;
+    Value target = op->getOperand(0);
+    for (int depth = 0; depth < 3; ++depth) {
+      Operation *def = target.getDefiningOp();
+      if (!def)
+        break;
+      if (isLocalSimtScopeOp(def)) {
+        staleL1GatherMarks.push_back(op);
+        return;
+      }
+      llvm::StringRef n = def->getName().getStringRef();
+      if ((n == "arith.extf" || n == "arith.truncf" || n == "tt.fp_to_fp" ||
+           n == "tt.bitcast" || n == "tt.trans") &&
+          def->getNumOperands() >= 1) {
+        target = def->getOperand(0);
+        continue;
+      }
+      break;
+    }
+  });
+  for (Operation *mark : staleL1GatherMarks)
+    mark->erase();
 
   return success();
 }

@@ -4683,13 +4683,54 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     }
   };
   auto matchesCvIndirectGatherSoftmaxLoop =
-      [&](const StageRoutePlan &plan) -> bool {
+      [&](StageRoutePlan &plan) -> bool {
     if (!plan.legal ||
         plan.implementations.size() != routes->stages.size() ||
         partition->stages.size() != routes->stages.size())
       return false;
 
+    auto isSafeBetweenForHoist = [](Operation *op) -> bool {
+      if (!op || op->hasTrait<OpTrait::IsTerminator>())
+        return false;
+      bool safe = true;
+      op->walk([&](Operation *nested) {
+        llvm::StringRef n = nested->getName().getStringRef();
+        if (n == "scope.scope") {
+          safe = false;
+          return WalkResult::interrupt();
+        }
+        if (n.starts_with("arith.") || n.starts_with("math.") ||
+            n == "annotation.mark" || n == "tt.dot" || n == "tt.trans" ||
+            n == "tt.reshape" || n == "tt.expand_dims" || n == "tt.broadcast" ||
+            n == "tt.splat" || n == "tt.addptr" || n == "tt.make_range" ||
+            n == "tt.reduce" || n == "tt.reduce.return" || n == "tt.fp_to_fp" ||
+            n == "tt.bitcast" || n == "tt.int_to_ptr" || n == "tt.ptr_to_int" ||
+            n == "tt.load" || n == "tt.clampf" || n == "tt.precise_divf" ||
+            n == "tt.precise_sqrt")
+          return WalkResult::advance();
+        safe = false;
+        return WalkResult::interrupt();
+      });
+      return safe;
+    };
+    auto isPurePrepOp = [](Operation *op) -> bool {
+      if (!op || op->getNumRegions() != 0 ||
+          op->hasTrait<OpTrait::IsTerminator>())
+        return false;
+      llvm::StringRef n = op->getName().getStringRef();
+      if (n.starts_with("arith."))
+        return true;
+      return n == "tt.trans" || n == "tt.reshape" || n == "tt.expand_dims" ||
+             n == "tt.broadcast" || n == "tt.splat" || n == "tt.addptr" ||
+             n == "tt.make_range" || n == "tt.bitcast" || n == "tt.fp_to_fp" ||
+             n == "tt.int_to_ptr" || n == "tt.ptr_to_int";
+    };
+
     llvm::StringSet<> allowedLoopIds;
+    bool anySplitHoistFused = false;
+    bool anySplitUnmergeable = false;
+    int64_t splitUnmergeableMaxRowBytes = 0;
+
     for (size_t loopIdx = 0; loopIdx < routes->stages.size(); ++loopIdx) {
       const LogicalStageCost &loopStage = routes->stages[loopIdx];
       if (loopStage.model != "loop_carried_recurrence" ||
@@ -4698,8 +4739,6 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           loopStage.features.unknownTripCountLoopCount > 0)
         continue;
 
-      // Reject loops that explicitly opt into the SIMD GM-to-L1 row-gather
-      // fast path (`al.compile_hint(..., "hivm.enable_l1_gather", True)`).
       bool hasExplicitL1GatherHint = false;
       for (Operation *loopRoot : partition->stages[loopIdx].operations) {
         if (!loopRoot)
@@ -4717,11 +4756,11 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           }
         });
       }
-      if (hasExplicitL1GatherHint)
-        continue;
 
       int64_t localSimtSemiGatherCount = 0;
       int64_t simdDotOpCount = 0;
+      int64_t maxLoopGatherRowBytes = 0;
+      int64_t totalLocalGatherOutBytes = 0;
       bool hasExpOp = false;
       bool hasSoftmaxReduceOrMax = false;
       SmallVector<Operation *, 4> simdDotOps;
@@ -4775,11 +4814,12 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
               const int64_t rowB = std::max<int64_t>(1, op.activeCols * eb);
               if (rowB >= 32) {
                 hasLoadRowGe32 = true;
-                break;
+                maxLoopGatherRowBytes = std::max(maxLoopGatherRowBytes, rowB);
               }
             }
             if (hasLoadRowGe32) {
               ++localSimtSemiGatherCount;
+              totalLocalGatherOutBytes += st.scopeOutputTensorBytes;
               Operation *anchorOp = nullptr;
               for (Operation *root : partStage.operations) {
                 if (root && root->getName().getStringRef() == "tt.load") {
@@ -4796,10 +4836,22 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
         }
       }
 
-      // Guard against split K/V gathers separated across a Cube `tt.dot`
-      // (which cannot merge into a single SIMT scope and incur 2x handoff
-      // barrier overhead per loop iteration).
+      // Narrow `hivm.enable_l1_gather` guard: keep explicit SIMD GM-to-L1
+      // row-gather on wide rows (>128B, >=2 full 128B cachelines/row), while
+      // still allowing Mix on narrow rows (<=128B, e.g. D=64 bf16) where SIMT
+      // scope delivers 1.4x-2.6x speedup over L1-gather SIMD.
+      if (hasExplicitL1GatherHint && maxLoopGatherRowBytes > 128)
+        continue;
+
+      // Classify split K/V gathers separated across a Cube `tt.dot`:
+      //   - Scheme B (hoist_fused_1_scope): pure read-only later gather with no
+      //     intervening memory writes, no data dependency on earlier gather /
+      //     dot / softmax, and combined output <= 32KB -> MaterializeSimtScopes
+      //     hoists and fuses them into 1 SIMT scope (no 2-scope penalty).
+      //   - Scheme A fallback (multi_scope_2_fallback): stays as 2+ separate
+      //     F=1 SIMT scopes and incurs measured 2-scope handoff penalty below.
       bool splitGatherAcrossDot = false;
+      bool canHoistFuse = true;
       if (localSimtGatherOps.size() >= 2) {
         Block *gatherBlock = localSimtGatherOps.front()->getBlock();
         Operation *firstGather = localSimtGatherOps.front();
@@ -4807,6 +4859,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
         for (Operation *gOp : localSimtGatherOps) {
           if (!gatherBlock || !gOp || gOp->getBlock() != gatherBlock) {
             splitGatherAcrossDot = true;
+            canHoistFuse = false;
             break;
           }
           if (gOp->isBeforeInBlock(firstGather))
@@ -4814,7 +4867,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           if (lastGather->isBeforeInBlock(gOp))
             lastGather = gOp;
         }
-        if (!splitGatherAcrossDot && gatherBlock) {
+        if (canHoistFuse && gatherBlock) {
           for (Operation *dotOp : simdDotOps) {
             Operation *dotInBlock = dotOp;
             while (dotInBlock && dotInBlock->getBlock() != gatherBlock)
@@ -4826,13 +4879,70 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
             }
           }
         }
+        if (splitGatherAcrossDot && canHoistFuse) {
+          if (totalLocalGatherOutBytes > 32768 ||
+              localSimtGatherOps.size() > 3) {
+            canHoistFuse = false;
+          } else {
+            DenseSet<Operation *> betweenSet;
+            for (Operation *cur = firstGather->getNextNode();
+                 cur && cur != lastGather; cur = cur->getNextNode()) {
+              if (!isSafeBetweenForHoist(cur)) {
+                canHoistFuse = false;
+                break;
+              }
+              betweenSet.insert(cur);
+            }
+            if (canHoistFuse) {
+              SmallVector<Operation *, 8> worklist;
+              DenseSet<Operation *> visited;
+              for (Value v : lastGather->getOperands()) {
+                Operation *def = v.getDefiningOp();
+                if (!def)
+                  continue;
+                if (def == firstGather) {
+                  canHoistFuse = false;
+                  break;
+                }
+                if (betweenSet.contains(def) && visited.insert(def).second)
+                  worklist.push_back(def);
+              }
+              while (canHoistFuse && !worklist.empty()) {
+                Operation *cur = worklist.pop_back_val();
+                if (!isPurePrepOp(cur)) {
+                  canHoistFuse = false;
+                  break;
+                }
+                for (Value v : cur->getOperands()) {
+                  Operation *def = v.getDefiningOp();
+                  if (!def)
+                    continue;
+                  if (def == firstGather) {
+                    canHoistFuse = false;
+                    break;
+                  }
+                  if (betweenSet.contains(def) && visited.insert(def).second)
+                    worklist.push_back(def);
+                }
+              }
+            }
+          }
+        }
       }
-      if (splitGatherAcrossDot)
-        continue;
 
       if (localSimtSemiGatherCount >= 1 && simdDotOpCount >= 2 && hasExpOp &&
-          hasSoftmaxReduceOrMax)
+          hasSoftmaxReduceOrMax) {
         allowedLoopIds.insert(loopStage.id);
+        if (splitGatherAcrossDot) {
+          if (canHoistFuse) {
+            anySplitHoistFused = true;
+          } else {
+            anySplitUnmergeable = true;
+            splitUnmergeableMaxRowBytes =
+                std::max(splitUnmergeableMaxRowBytes, maxLoopGatherRowBytes);
+          }
+        }
+      }
     }
 
     if (allowedLoopIds.empty())
@@ -4850,7 +4960,24 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           return false;
       }
     }
-    return totalLocalSimtStages > 0;
+    if (totalLocalSimtStages <= 0)
+      return false;
+
+    // Scheme A fallback pricing: unmergeable 2+ separate SIMT scopes incur
+    // extra per-iteration SIMT<->SIMD boundary barriers (measured ~1.12x on
+    // D=64/128B rows, ~1.55x+ on D>=128/256B rows so wide rows stay on SIMD).
+    if (anySplitUnmergeable) {
+      const double multiScopePenalty =
+          (splitUnmergeableMaxRowBytes <= 128) ? 1.15 : 1.55;
+      plan.totalCycles *= multiScopePenalty;
+      plan.diagnostic<std::string>("cv_split_gather_mode") =
+          "multi_scope_2_fallback";
+      plan.diagnostic<double>("cv_multi_scope_penalty") = multiScopePenalty;
+    } else if (anySplitHoistFused) {
+      plan.diagnostic<std::string>("cv_split_gather_mode") =
+          "hoist_fused_1_scope";
+    }
+    return true;
   };
   auto enforceMixedAllowlist = [&](StageRoutePlan &plan) {
     if (!plan.legal)
