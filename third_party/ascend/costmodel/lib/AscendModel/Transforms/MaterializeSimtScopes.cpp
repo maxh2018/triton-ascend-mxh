@@ -1794,7 +1794,7 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
                 cur->getAttrOfType<IntegerAttr>(kScopeSuperblockFactorAttr);
             auto [multiDimB, bytesB] = scopeOutMetrics(cur);
             if (factorA == factorB && (multiDimA + multiDimB) <= 3 &&
-                (bytesA + bytesB) <= 32768 &&
+                (bytesA + bytesB) <= 65536 &&
                 (!crossedNonTrivial || isReadOnlySimtScope(cur)))
               scopeB = cur;
             break;

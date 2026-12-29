@@ -4837,10 +4837,11 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       }
 
       // Narrow `hivm.enable_l1_gather` guard: keep explicit SIMD GM-to-L1
-      // row-gather on wide rows (>128B, >=2 full 128B cachelines/row), while
-      // still allowing Mix on narrow rows (<=128B, e.g. D=64 bf16) where SIMT
-      // scope delivers 1.4x-2.6x speedup over L1-gather SIMD.
-      if (hasExplicitL1GatherHint && maxLoopGatherRowBytes > 128)
+      // row-gather on very wide rows (>256B, e.g. D>=256 bf16 where Mix
+      // regresses ~0.71x), while allowing Mix on narrow/medium rows (<=256B,
+      // e.g. D=64 bf16 128B/row and D=128 bf16 256B/row) where 1-scope fused
+      // SIMT gather delivers 1.20x-2.6x speedup over V-only L1-gather SIMD.
+      if (hasExplicitL1GatherHint && maxLoopGatherRowBytes > 256)
         continue;
 
       // Classify split K/V gathers separated across a Cube `tt.dot`:
@@ -4880,7 +4881,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           }
         }
         if (splitGatherAcrossDot && canHoistFuse) {
-          if (totalLocalGatherOutBytes > 32768 ||
+          if (totalLocalGatherOutBytes > 65536 ||
               localSimtGatherOps.size() > 3) {
             canHoistFuse = false;
           } else {
