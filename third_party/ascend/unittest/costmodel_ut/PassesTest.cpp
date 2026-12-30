@@ -704,6 +704,75 @@ TEST(CostModelPassesTest, ExternalAnalysisAndSourceShareLaunchBoundLoopFacts) {
   EXPECT_FALSE(function.getArgAttr(0, "ascend.costmodel.runtime_value"));
 }
 
+TEST(CostModelPassesTest, PreservePointerExpansionAxisForSquareGather) {
+  // Equal extents make it impossible to infer the expansion axis from shape.
+  for (int axis : {0, 1}) {
+    SCOPED_TRACE(axis);
+    mlir::MLIRContext context;
+    context.allowUnregisteredDialects();
+    std::string ir = R"mlir(
+module {
+  func.func @main(%base: i64, %idx: tensor<4xi32>) -> (tensor<4x4xf32>, tensor<SHAPExi64>) {
+    %ptr = "tt.splat"(%base) : (i64) -> tensor<4xi64>
+    %rows = "tt.addptr"(%ptr, %idx) : (tensor<4xi64>, tensor<4xi32>) -> tensor<4xi64>
+    %expanded = "tt.expand_dims"(%rows) {axis = AXIS : i32}
+      : (tensor<4xi64>) -> tensor<SHAPExi64>
+    %addr = "tt.broadcast"(%expanded) : (tensor<SHAPExi64>) -> tensor<4x4xi64>
+    %data = "tt.load"(%addr) : (tensor<4x4xi64>) -> tensor<4x4xf32>
+    return %data, %expanded : tensor<4x4xf32>, tensor<SHAPExi64>
+  }
+}
+)mlir";
+    ir.replace(ir.find("AXIS"), 4, std::to_string(axis));
+    while (ir.find("SHAPE") != std::string::npos)
+      ir.replace(ir.find("SHAPE"), 5, axis == 0 ? "1x4" : "4x1");
+    auto module = parseModule(context, ir);
+    ASSERT_TRUE(module);
+    mlir::ascend::SimtAnchorPlan plan;
+    mlir::ascend::SimtAnchorDescriptor anchor;
+    anchor.operation = findFirstOp(*module, "tt.load");
+    anchor.kind = mlir::ascend::SimtAnchorKind::DirectGather;
+    anchor.materializable = true;
+    plan.anchors.push_back(anchor);
+    ASSERT_TRUE(mlir::succeeded(materializeSimtAnchorPlan(*module, plan)));
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+    Operation *scope = findFirstOp(*module, "scope.scope");
+    ASSERT_NE(scope, nullptr);
+    EXPECT_TRUE(scope->hasAttr(
+        mlir::ascend::simt_selection::kLocalizeGatherRangesAttr));
+    // The escaping pointer models a sibling use outside the SIMT scope.
+    Operation *ret = findFirstOp(*module, "func.return");
+    ASSERT_NE(ret, nullptr);
+    auto *outerAdd = ret->getOperand(1).getDefiningOp();
+    ASSERT_NE(outerAdd, nullptr);
+    ASSERT_EQ(outerAdd->getName().getStringRef(), "tt.addptr");
+    auto *outerOffset = outerAdd->getOperand(1).getDefiningOp();
+    ASSERT_NE(outerOffset, nullptr);
+    ASSERT_EQ(outerOffset->getName().getStringRef(), "tt.expand_dims");
+    EXPECT_EQ(getI64Attr(outerOffset, "axis"), axis);
+
+    Operation *load = findFirstOp(*module, "tt.load");
+    ASSERT_NE(load, nullptr);
+    auto *add = load->getOperand(0).getDefiningOp();
+    ASSERT_NE(add, nullptr);
+    ASSERT_EQ(add->getName().getStringRef(), "tt.addptr");
+    auto *broadcast = add->getOperand(1).getDefiningOp();
+    ASSERT_NE(broadcast, nullptr);
+    ASSERT_EQ(broadcast->getName().getStringRef(), "tt.broadcast");
+    auto *expand = broadcast->getOperand(0).getDefiningOp();
+    ASSERT_NE(expand, nullptr);
+    ASSERT_EQ(expand->getName().getStringRef(), "tt.expand_dims");
+    EXPECT_EQ(getI64Attr(expand, "axis"), axis);
+    auto ty =
+        mlir::cast<mlir::RankedTensorType>(expand->getResult(0).getType());
+    ASSERT_EQ(ty.getRank(), 2);
+    EXPECT_EQ(ty.getDimSize(axis), 1);
+    EXPECT_EQ(ty.getDimSize(1 - axis), 4);
+    EXPECT_TRUE(ty.getElementType().isInteger(32));
+  }
+}
+
 TEST(CostModelPassesTest, MaterializeSimtScopePreservesEscapingSSAResult) {
   mlir::MLIRContext context;
   auto module = parseModule(context, R"mlir(

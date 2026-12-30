@@ -36,6 +36,9 @@ inline constexpr llvm::StringLiteral kEffectiveExecutionAttr =
     "ascend.simt_costmodel.effective";
 // Use one spelling from the Python API through TTIR and Route Model lowering.
 inline constexpr llvm::StringLiteral kVectorModeAttr = "vector_mode";
+// Rebuild captured column ranges after CSE for rank-expanded gather pointers.
+inline constexpr llvm::StringLiteral kLocalizeGatherRangesAttr =
+    "ascend.localize_gather_ranges";
 inline constexpr llvm::StringLiteral kLegacyVectorModeAttr = "vector_type";
 
 inline constexpr llvm::StringLiteral kAllSimd = "all_simd";

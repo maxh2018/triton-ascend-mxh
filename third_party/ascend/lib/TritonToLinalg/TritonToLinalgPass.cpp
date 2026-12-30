@@ -2347,6 +2347,37 @@ void TritonToLinalgPass::runOnOperation() {
       if (op->use_empty())
         op->erase();
     }
+
+    // CSE may have hoisted the column range together with its expand_shape.
+    // Wait until expand_shape is localized above, then make the column index
+    // inside the SIMT scope so it has a local layout during coalescing.
+    if (!scopeOp->removeAttr(
+            mlir::ascend::simt_selection::kLocalizeGatherRangesAttr))
+      return;
+    OpBuilder rangeBuilder(&entry, entry.begin());
+    DenseMap<Value, Value> localRanges;
+    scopeOp->walk([&](triton::ExpandDimsOp expand) {
+      if (expand.getAxis() != 0)
+        return;
+      Value src = expand->getOperand(0);
+      auto gen = src.getDefiningOp<linalg::GenericOp>();
+      if (!gen || scopeOp->isProperAncestor(gen.getOperation()) ||
+          !gen->hasAttr("tt.from_make_range"))
+        return;
+      auto ty = dyn_cast<RankedTensorType>(src.getType());
+      auto offset = gen->getAttrOfType<IntegerAttr>("tt.make_range_offset");
+      auto size = gen->getAttrOfType<IntegerAttr>("tt.make_range_size");
+      if (!ty || ty.getRank() != 1 || !ty.hasStaticShape() ||
+          !ty.getElementType().isInteger(32) || !offset ||
+          offset.getInt() != 0 || !size || size.getInt() != ty.getDimSize(0) ||
+          size.getInt() <= 0 || size.getInt() > INT32_MAX)
+        return;
+      Value &local = localRanges[src];
+      if (!local)
+        local = rangeBuilder.create<triton::MakeRangeOp>(
+            expand.getLoc(), ty, 0, static_cast<int32_t>(size.getInt()));
+      expand->setOperand(0, local);
+    });
   });
   // Without input source locations, there is nothing useful to recover.
   if (inputHasSourceLocation)

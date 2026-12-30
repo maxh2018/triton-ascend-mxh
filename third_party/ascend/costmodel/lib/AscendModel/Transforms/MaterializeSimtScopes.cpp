@@ -76,6 +76,9 @@ struct DecomposedPtrChain {
   Value rawScalarPtr;
   SmallVector<Value, 4> scalarOffsets;
   SmallVector<Value, 4> tensorOffsets;
+  // A 2-D pointer chain can have only one 1-D -> 2-D expansion. Remember
+  // its axis rather than inferring it from possibly equal extents.
+  Operation *pointerExpansion = nullptr;
   bool valid = false;
 };
 
@@ -99,6 +102,13 @@ static DecomposedPtrChain decomposePtrChain(Value ptr) {
       cur = def->getOperand(0);
       continue;
     }
+    if (name == "tt.expand_dims" && ptrTensorTy.getRank() == 2 &&
+        cast<RankedTensorType>(cur.getType()).getRank() == 2) {
+      auto axis = def->getAttrOfType<IntegerAttr>("axis");
+      if (!axis || (axis.getInt() != 0 && axis.getInt() != 1))
+        return info;
+      info.pointerExpansion = def;
+    }
     if ((name == "tt.broadcast" || name == "tt.expand_dims" ||
          name == "tt.splat") &&
         def->getNumOperands() == 1) {
@@ -112,6 +122,38 @@ static DecomposedPtrChain decomposePtrChain(Value ptr) {
     info.valid = true;
   }
   return info;
+}
+
+// A sibling SIMD load can still use the same expanded pointer. Its lowering
+// cannot consume expand_dims on pointers. Keep the scalar base and expand
+// the integer offset instead, without moving the load or its mask.
+static void normalizeSharedPointerExpansion(Operation *expand) {
+  if (expand->use_empty())
+    return;
+  Operation *add = expand->getOperand(0).getDefiningOp();
+  if (!add || add->getName().getStringRef() != "tt.addptr")
+    return;
+  Operation *splat = add->getOperand(0).getDefiningOp();
+  if (!splat || splat->getName().getStringRef() != "tt.splat")
+    return;
+  auto ptrTy = cast<RankedTensorType>(expand->getResult(0).getType());
+  Value offset = add->getOperand(1);
+  auto offTy = dyn_cast<RankedTensorType>(offset.getType());
+  if (!offTy || offTy.getRank() != 1 || offTy.getEncoding() ||
+      ptrTy.getEncoding())
+    return;
+  OpBuilder b(expand);
+  Location loc = expand->getLoc();
+  auto expandedTy =
+      RankedTensorType::get(ptrTy.getShape(), offTy.getElementType());
+  Value base = createGenericOp(b, loc, "tt.splat", ptrTy, splat->getOperand(0))
+                   ->getResult(0);
+  Value off = createGenericOp(b, loc, "tt.expand_dims", expandedTy, offset,
+                              {b.getNamedAttr("axis", expand->getAttr("axis"))})
+                  ->getResult(0);
+  Value ptr =
+      createGenericOp(b, loc, "tt.addptr", ptrTy, {base, off})->getResult(0);
+  expand->getResult(0).replaceAllUsesWith(ptr);
 }
 
 static bool isSplatConstantOne(Value value) {
@@ -1244,6 +1286,24 @@ static Operation *canonicalizeSimtScopeMemoryOps(Operation *scopeOp) {
           b, loc, rawOff, &body, /*swapAxes2D=*/canTranspose, rebuildCache,
           narrowI32, cvAttn.matched ? cvAttn.loopIV : Value());
       rebuilt = ensureIntType(b, loc, rebuilt, offIntTy);
+      // Moving addptr past expand_dims must also expand the integer offset.
+      // tt.broadcast changes extents but cannot change the operand rank.
+      auto rebuiltTy = cast<RankedTensorType>(rebuilt.getType());
+      if (chain.pointerExpansion && rebuiltTy.getRank() == 1) {
+        int64_t axis =
+            chain.pointerExpansion->getAttrOfType<IntegerAttr>("axis").getInt();
+        if (canTranspose)
+          axis = 1 - axis;
+        SmallVector<int64_t, 2> shape(2, 1);
+        shape[1 - axis] = rebuiltTy.getDimSize(0);
+        auto expandedTy = RankedTensorType::get(shape, offIntTy);
+        rebuilt =
+            createGenericOp(b, loc, "tt.expand_dims", expandedTy, rebuilt,
+                            {b.getNamedAttr("axis", b.getI32IntegerAttr(axis))})
+                ->getResult(0);
+        scopeOp->setAttr(kLocalizeGatherRangesAttr, b.getUnitAttr());
+        normalizeSharedPointerExpansion(chain.pointerExpansion);
+      }
       if (!rowOrGeneralOff) {
         rowOrGeneralOff = rebuilt;
       } else {
@@ -1849,6 +1909,8 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
         fusedState.addAttributes(scopeA->getAttrs());
         fusedState.addRegion();
         Operation *fused = builder.create(fusedState);
+        if (scopeB->hasAttr(kLocalizeGatherRangesAttr))
+          fused->setAttr(kLocalizeGatherRangesAttr, builder.getUnitAttr());
         Block *fusedBody = new Block();
         fused->getRegion(0).push_back(fusedBody);
 
